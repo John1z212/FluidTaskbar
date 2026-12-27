@@ -141,7 +141,7 @@ Settings, notes and reminders stay in the folder `data` beside the program, so d
 - It needs Windows 11. Windows 10 is not supported.
 - Pairing a new Bluetooth device still happens in Windows Settings; the dock connects those that are paired.
 - Exchange rates are given in Vietnamese dong.
-- If you also use GlassTopBar: while its notifications are on, it turns the banners of Windows off, so the dock then shows only those of apps that draw their own, such as Zalo. Choose one of the two. To have them on the dock, turn notifications off in GlassTopBar; to have them on the bar, turn off "Show new notifications on the dock" under Settings, System.
+- If you also use GlassTopBar, both show every notification. Turn off the one you do not want: notifications in GlassTopBar, or "Show new notifications on the dock" under Settings, System. While those of GlassTopBar are on, the banners on the dock have no reply buttons, because it turns the banners of Windows off.
 
 <details>
 <summary><b>Does it replace Explorer or change Windows?</b></summary>

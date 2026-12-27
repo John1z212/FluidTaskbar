@@ -47,6 +47,8 @@ pub struct Toast {
     /// The whole of it, and what puts it away.
     pub whole: usize,
     pub cross: Option<usize>,
+    /// Its number in the list of Windows, if it comes from there and nobody else shows it.
+    pub note: Option<u32>,
 }
 
 /// What the user does with one.

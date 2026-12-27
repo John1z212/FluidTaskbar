@@ -10,8 +10,8 @@ use std::{
 
 use dock_core::{WindowId, apps::AppKey, notes::Note};
 use dock_system::{
-    capture::CaptureEvent, drop::DropNews, icons::Icon, keys::KeySignal, recent::JumpList, toasts::Heard, tray::Said,
-    window_list::Signal,
+    capture::CaptureEvent, drop::DropNews, icons::Icon, keys::KeySignal, notifications::Fresh, recent::JumpList,
+    toasts::Heard, tray::Said, window_list::Signal,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -45,7 +45,7 @@ pub enum News {
         news: DropNews,
     },
     /// The notifications of Windows. `None` if it does not let the dock read them.
-    Notes(Option<Vec<Note>>),
+    Notes(Option<Vec<Note>>, Vec<Fresh>),
     /// Those that Windows would show on the screen now.
     Toasts(Heard),
     /// Apps were installed or removed.

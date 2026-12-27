@@ -9,6 +9,7 @@ use std::{
 
 use dock_core::{
     apps::AppKey,
+    notes::Note,
     options::Toggle,
     row::ItemKey,
     toasts::{Press, Toast},
@@ -16,6 +17,7 @@ use dock_core::{
 use dock_render::Align;
 use dock_system::{
     actions::{let_others_front, open},
+    notifications::Fresh,
     toasts::{Toasts, usual_time},
 };
 
@@ -36,6 +38,8 @@ const AFTER: Duration = Duration::from_millis(2500);
 const OLD: Duration = Duration::from_secs(20);
 /// After so long one that was put away, but is still there, is told to go once more.
 const STUBBORN: Duration = Duration::from_secs(3);
+/// So long Windows may still bring one that came while its window took none.
+const LATE: Duration = Duration::from_secs(330);
 const BUTTON: f32 = 32.0;
 const GAP: f32 = 6.0;
 /// Room for the button that sends an answer.
@@ -58,6 +62,10 @@ pub struct Banners {
     now: Vec<Toast>,
     /// Those that were put away, and when. Windows may still have them for a moment.
     gone: HashMap<u64, (Toast, Instant)>,
+    /// The window of Windows takes no new ones now.
+    pub stuck: bool,
+    /// What was shown from the list meanwhile. Windows brings it once more when it can.
+    told: Vec<(Note, Instant)>,
 }
 
 impl Banners {
@@ -68,6 +76,11 @@ impl Banners {
     fn get(&self, key: u64) -> Option<&Toast> {
         self.list.iter().map(|banner| &banner.toast).find(|toast| toast.key == key)
     }
+}
+
+/// Whether Windows brings here what was shown from its list already.
+fn is_same(toast: &Toast, note: &Note) -> bool {
+    toast.exe.is_empty() && toast.app == note.app && toast.title == note.title && toast.text.starts_with(&note.text)
 }
 
 /// Which of those that are there now a click on `toast` is for: itself, or for an earlier message
@@ -96,16 +109,20 @@ impl Content {
 
     /// Those that Windows would show now.
     pub fn take_toasts(&mut self, toasts: Vec<Toast>, now: Instant) {
-        let Banners { list, gone, now: there, .. } = &mut self.banners;
+        let Banners { list, gone, now: there, told, watch, .. } = &mut self.banners;
         there.clone_from(&toasts);
+        told.retain(|(_, since)| now < *since + LATE);
         gone.retain(|key, _| toasts.iter().any(|toast| toast.key == *key));
         // An app says the next thing in the same window. What it said before stays for its time.
         let mut before: HashMap<String, usize> = HashMap::new();
-        for banner in list.iter().filter(|banner| toasts.iter().all(|toast| toast.key != banner.toast.key)) {
+        for banner in list
+            .iter()
+            .filter(|banner| banner.toast.note.is_none() && toasts.iter().all(|toast| toast.key != banner.toast.key))
+        {
             *before.entry(banner.toast.exe.clone()).or_default() += 1;
         }
         list.retain(|Banner { toast, .. }| {
-            if toasts.iter().any(|now| now.key == toast.key) {
+            if toast.note.is_some() || toasts.iter().any(|now| now.key == toast.key) {
                 return true;
             }
             let Some(left) = before.get_mut(&toast.exe) else { return false };
@@ -113,14 +130,52 @@ impl Content {
             // Only the latest, or many in a row would go on for minutes.
             !toast.exe.is_empty() && *left < MOST - 1 && toasts.iter().any(|now| now.exe == toast.exe)
         });
-        for toast in toasts.into_iter().filter(|toast| !gone.contains_key(&toast.key)) {
+        for toast in toasts {
+            if gone.contains_key(&toast.key) {
+                continue;
+            }
             match list.iter_mut().find(|known| known.toast.key == toast.key) {
                 Some(known) => known.toast = toast,
+                None if let Some(at) = told.iter().position(|(note, _)| is_same(&toast, note)) => {
+                    told.remove(at);
+                    watch.iter().for_each(|watch| watch.press(toast.key, Press::Away));
+                    gone.insert(toast.key, (toast, now));
+                }
                 None => list.push(Banner { toast, came: now, until: None }),
             }
         }
         let answers = self.panels.answers.filter(|key| self.banners.get(*key).is_some());
         self.panels.answers = answers;
+    }
+
+    /// Shows those of the list that Windows does not show, or not now.
+    pub fn show_notes(&mut self, fresh: &[Fresh], now: Instant) {
+        if !self.config.options[Toggle::Banners] {
+            return;
+        }
+        let Banners { list, told, stuck, .. } = &mut self.banners;
+        for one in fresh.iter().filter(|one| one.unshown || *stuck) {
+            let Some(note) = self.inbox.notes.get(one.id) else { continue };
+            if !one.unshown {
+                told.push((note.clone(), now));
+            }
+            // Only the latest, or many in a row would go on for minutes.
+            let mut others = list.iter().enumerate().filter(|(_, banner)| banner.toast.note.is_some());
+            if let (Some((oldest, _)), true) = (others.next(), others.count() + 1 >= MOST) {
+                list.remove(oldest);
+            }
+            let (app, title, text) = (note.app.clone(), note.title.clone(), note.text.clone());
+            // Far from the numbers that count the messages of apps.
+            let key = u64::MAX - u64::from(one.id);
+            let toast = Toast { key, app, title, text, note: Some(one.id), ..Toast::default() };
+            list.push(Banner { toast, came: now, until: None });
+        }
+    }
+
+    /// Those from the list go when they are no longer on it.
+    pub fn keep_noted(&mut self) {
+        let notes = &self.inbox.notes;
+        self.banners.list.retain(|banner| banner.toast.note.is_none_or(|id| notes.get(id).is_some()));
     }
 
     /// Puts away what has been there long enough, but not while the pointer is on it or the
@@ -175,6 +230,14 @@ impl Content {
         let Banners { watch, list, gone, now: there, .. } = &mut self.banners;
         let Some(at) = list.iter().position(|banner| banner.toast.key == key) else { return };
         let toast = list.remove(at).toast;
+        if let Some(id) = toast.note {
+            // It stays on the list unless it was opened.
+            if what != Press::Away {
+                let_others_front();
+                self.open_note(id);
+            }
+            return;
+        }
         gone.insert(key, (toast.clone(), Instant::now()));
         if self.panels.answers == Some(key) {
             self.panels.answers = None;
@@ -322,15 +385,71 @@ mod tests {
         Toast {
             key,
             app: "Chat".into(),
-            title: format!("Bạn {key}"),
-            text: "Tối nay?".into(),
+            title: format!("Friend {key}"),
+            text: "Tonight?".into(),
             urgent,
             buttons: vec![button(5, "Gửi"), button(7, "Mở")],
             field: Some((4, "Trả lời".into())),
             whole: 0,
             exe: String::new(),
             cross: Some(3),
+            note: None,
         }
+    }
+
+    fn note(id: u32, title: &str) -> Note {
+        let (app, title, text) = ("Chat".into(), title.into(), "Tonight?".into());
+        Note { id, app, app_id: "Chat!1".into(), title, text, at: std::time::SystemTime::now() }
+    }
+
+    #[test]
+    fn what_windows_does_not_show_comes_from_its_list() {
+        let (mut content, now) = (content().0, Instant::now());
+        content.config.options[Toggle::Banners] = true;
+        let shown = |content: &Content| content.banners.list.iter().map(|one| one.toast.note).collect::<Vec<_>>();
+        let fresh = |id, unshown| Fresh { id, unshown };
+        content.take_notes(Some((1..=6).map(|id| note(id, &format!("Friend {id}"))).collect()));
+        // Windows shows it itself.
+        content.show_notes(&[fresh(1, false)], now);
+        assert_eq!(shown(&content), []);
+        content.show_notes(&[fresh(1, true), fresh(99, true)], now);
+        assert_eq!(shown(&content), [Some(1)]);
+        // What Windows tells of leaves it alone, and only the latest stay.
+        content.take_toasts(vec![toast(1, false)], now);
+        content.take_toasts(Vec::new(), now);
+        content.show_notes(&[fresh(2, true), fresh(3, true), fresh(4, true)], now);
+        assert_eq!(shown(&content), [Some(2), Some(3), Some(4)]);
+        // It goes by itself, with a click on its cross, and with the one on the list.
+        content.panels.open = Some(Panel::Banner);
+        let until = content.mind_banners(now, false).unwrap();
+        content.press_banner(u64::MAX - 3, Press::Away);
+        content.take_notes(Some((3..=6).map(|id| note(id, "Friend")).collect()));
+        assert_eq!(shown(&content), [Some(4)]);
+        content.mind_banners(until, false);
+        assert!(!content.banners.any() && content.banners.gone.is_empty());
+        assert!(content.inbox.notes.get(4).is_some(), "it stays on the list");
+        // Not if the user wants none.
+        content.config.options[Toggle::Banners] = false;
+        content.show_notes(&[fresh(5, true)], now);
+        assert!(!content.banners.any());
+    }
+
+    #[test]
+    fn what_came_while_the_window_of_windows_was_stuck_is_not_shown_twice() {
+        let (mut content, now) = (content().0, Instant::now());
+        content.config.options[Toggle::Banners] = true;
+        content.banners.stuck = true;
+        content.take_notes(Some(vec![note(1, "Friend 1")]));
+        content.show_notes(&[Fresh { id: 1, unshown: false }], now);
+        assert_eq!(content.banners.list.len(), 1);
+        content.press_banner(u64::MAX - 1, Press::Away);
+        // Windows brings it later, and then another one that says the same.
+        content.banners.stuck = false;
+        content.take_toasts(vec![toast(1, false)], now);
+        assert!(!content.banners.any());
+        content.take_toasts(Vec::new(), now);
+        content.take_toasts(vec![Toast { key: 2, ..toast(1, false) }], now);
+        assert_eq!(content.banners.list.len(), 1);
     }
 
     #[test]
@@ -403,8 +522,8 @@ mod tests {
         content.panels.open = Some(Panel::Banner);
         let width = &mut |text: &str, size: f32, _: u16| text.chars().count() as f32 * size * 0.5;
         let page = content.banner_page(width).unwrap();
-        let titles = says(&page).into_iter().filter(|text| text.starts_with("Bạn")).collect::<Vec<_>>();
-        assert_eq!(titles, ["Bạn 1", "Bạn 2", "Bạn 3"]);
+        let titles = says(&page).into_iter().filter(|text| text.starts_with("Friend")).collect::<Vec<_>>();
+        assert_eq!(titles, ["Friend 1", "Friend 2", "Friend 3"]);
         assert!(!content.panels.wants_keys(), "it must not take the keyboard from the user");
         let field = page.parts.iter().find(|part| part.id == id(("answer", 1_u64))).unwrap();
         field.click.clone().unwrap()(&mut content);

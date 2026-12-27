@@ -561,10 +561,12 @@ impl Host {
                     bar.open_panel(&mut self.content, Panel::Widget(Widget::Files))?;
                 }
             }
-            News::Notes(list) => {
+            News::Toasts(Heard::Stuck(stuck)) => self.content.banners.stuck = stuck,
+            News::Notes(list, fresh) => {
                 self.content.take_notes(list);
+                self.content.show_notes(&fresh, now);
                 self.todo.arrange = true;
-                self.todo.page |= self.content.is_board_open();
+                self.todo.page |= matches!(self.content.panels.open, Some(Panel::Notes | Panel::Banner));
             }
             News::Apps => self.dues.set(Due::Apps, Some(now + APPS)),
             News::Failed(app) => {

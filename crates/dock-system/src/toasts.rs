@@ -112,6 +112,8 @@ fn is_host(window: HWND) -> bool {
 }
 
 const CORE: &str = "Windows.UI.Core.CoreWindow";
+/// What the notifications stand in there.
+const FRAME: &str = "ToastCenterScrollViewer";
 
 /// Whether it is a window of its own that stays over the others.
 fn is_above(window: HWND) -> bool {
@@ -288,6 +290,9 @@ pub enum Heard {
     Now(Vec<Toast>),
     /// An app that draws its own, by the name of its file, which nobody has chosen yet.
     Own(String),
+    /// The window of Windows stands there empty and takes no new one, or does so again. That
+    /// is so when its service begins anew while one is on the screen, for as long as `LONG`.
+    Stuck(bool),
 }
 
 enum Ask {
@@ -402,12 +407,14 @@ struct Open {
     says: Option<Says>,
     toasts: Vec<Toast>,
     parts: Vec<IUIAutomationElement>,
+    /// Whether it is the frame for the notifications of Windows, with none in it.
+    bare: bool,
 }
 
 impl Open {
     fn new(window: isize, own: Option<(String, String)>) -> Self {
         let now = Instant::now();
-        Self { window, came: now, since: now, own, says: None, toasts: Vec::new(), parts: Vec::new() }
+        Self { window, came: now, since: now, own, says: None, toasts: Vec::new(), parts: Vec::new(), bare: false }
     }
 
     /// Reads it anew. Returns whether it is worth another look.
@@ -435,6 +442,7 @@ impl Open {
             None => toasts(&parts),
             Some((exe, app)) => own(&parts, exe, app).into_iter().collect(),
         };
+        self.bare = self.own.is_none() && found.is_empty() && parts.iter().any(|part| part.id == FRAME);
         if self.own.is_some() {
             found.iter_mut().for_each(|toast| toast.key = self.key(toast.key));
         }
@@ -533,7 +541,7 @@ fn click(window: HWND, part: &IUIAutomationElement) -> Result<()> {
 }
 
 /// Whether the user looks at something that no notification should cover.
-fn is_busy() -> bool {
+pub(crate) fn is_busy() -> bool {
     // SAFETY: A plain question.
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state != QUNS_ACCEPTS_NOTIFICATIONS)
 }
@@ -554,6 +562,8 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
     let (mut open, mut told): (Vec<Open>, Vec<Toast>) = (Vec::new(), Vec::new());
     // Since when an app shows nothing any more of what it has told.
     let mut closed: Option<Instant> = None;
+    // The window of Windows that takes no new ones.
+    let mut stuck: Option<isize> = None;
     // New windows, and those that may be of an app which the user does not know of yet.
     let mut new: Vec<(isize, Instant)> = Vec::new();
     let mut passing: Vec<(isize, Instant, String)> = Vec::new();
@@ -599,6 +609,9 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
         }
         for (change, window) in HEARD.take() {
             open.retain(|open| open.window != window);
+            if stuck.take_if(|stuck| *stuck == window).is_some() {
+                on(Heard::Stuck(false));
+            }
             match change {
                 Change::Windows => {
                     open.push(Open::new(window, None));
@@ -650,6 +663,10 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
             let stays = open.read(&reader);
             if !stays {
                 hide(hwnd(open.window), false);
+                if open.bare && is_there(open.window) {
+                    stuck = Some(open.window);
+                    on(Heard::Stuck(true));
+                }
             }
             stays
         });

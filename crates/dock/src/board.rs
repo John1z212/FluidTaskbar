@@ -92,7 +92,7 @@ fn month_of(now: &Now) -> Month {
 
 impl Inbox {
     pub fn new() -> io::Result<Self> {
-        let hear = |list| tell(News::Notes(list));
+        let hear = |list, fresh| tell(News::Notes(list, fresh));
         let reader = (!cfg!(test)).then(|| Notifications::new(hear)).transpose()?;
         Ok(Self {
             notes: Notes::new(SystemTime::now()),
@@ -168,6 +168,7 @@ impl Content {
     pub fn take_notes(&mut self, list: Option<Vec<Note>>) {
         self.inbox.allowed = Some(list.is_some());
         self.inbox.notes.set(list.unwrap_or_default());
+        self.keep_noted();
         if self.is_board_open() {
             self.look_at_notes();
         }
@@ -223,7 +224,7 @@ impl Content {
     }
 
     /// Brings the app of a notification forward, or opens it.
-    fn open_note(&mut self, id: u32) -> Then {
+    pub fn open_note(&mut self, id: u32) -> Then {
         let app_id = self.inbox.notes.get(id).map(|note| note.app_id.clone()).unwrap_or_default();
         let on_dock = self.app_of(&app_id).and_then(|key| self.apps.get(&key));
         let key = AppKey::new(Some(&app_id), "");
