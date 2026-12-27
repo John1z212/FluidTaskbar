@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+dock-core = { path = "crates/dock-core" }
+dock-render = { path = "crates/dock-render" }
+dock-system = { path = "crates/dock-system" }
+serde_json = "1"
+windows = "0.62.2"
+windows-core = "0.62.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1

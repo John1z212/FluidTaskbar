@@ -1,0 +1,258 @@
+//! What the user chose.
+
+use std::{collections::BTreeMap, io, path::Path};
+
+use serde_json::{Value, json};
+
+use crate::{
+    apps::Pin,
+    file::{self, Object, Reader},
+    flight::Style,
+    options::Options,
+    speech::Speech,
+    start::StartLayout,
+    widgets::{Detail, Widgets},
+    zones::Zones,
+};
+
+choices! {
+    /// What the pointer does to the icons.
+    Hover {
+        /// A drop of glass runs along under the pointer.
+        Drop "drop" "Giọt kính" "Glass drop",
+        /// The icon rises.
+        Lift "lift" "Nhấc lên" "Lift up",
+        /// The icon and its neighbours grow.
+        Zoom "zoom" "Phóng to" "Grow",
+        Off "off" "Không" "None",
+    }
+}
+
+choices! {
+    /// What happens where a window meets the dock.
+    Maximized {
+        /// The dock hides while a window lies over its place, see `dodge`.
+        Dodge "dodge" "Tự ẩn" "Hide by itself",
+        /// Maximised windows end above it.
+        Above "above" "Chừa chỗ cho dock" "Keep space for the dock",
+        /// They go down to the edge, and it stands on them.
+        Behind "behind" "Nằm dưới dock" "Go under the dock",
+    }
+}
+
+choices! {
+    /// Whose Start the Windows key opens.
+    WinKeyFor {
+        Dock "dock" "Start của dock" "The dock's Start",
+        Windows "windows" "Start của Windows" "Windows Start",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    /// `None` until the pins of the Windows taskbar were taken over.
+    pub pins: Option<Vec<Pin>>,
+    pub hover: Hover,
+    pub maximized: Maximized,
+    /// How windows go into the dock and come back.
+    pub minimised: Style,
+    pub win_key: WinKeyFor,
+    /// `None` until the pins of the Start of Windows were taken over.
+    pub start: Option<StartLayout>,
+    /// The programs that draw notifications in windows of their own, by the names of their
+    /// files, and whether the dock shows those in its own way.
+    pub frames: BTreeMap<String, bool>,
+    /// Whether Start may offer to get Everything.
+    pub offers: bool,
+    pub options: Options,
+    pub widgets: Widgets,
+    pub zones: Zones,
+    /// What the dock speaks.
+    pub speech: Speech,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::read("{}").0
+    }
+}
+
+impl Config {
+    /// Every value that cannot be read is the usual one. Also returns whether there was such
+    /// a value.
+    pub fn read(text: &str) -> (Self, bool) {
+        let from = Reader::default();
+        let all = from.all(text);
+        let config = Self {
+            pins: from.list(&all, "pins", read_pin),
+            hover: from.get(&all, "hover", Hover::read).unwrap_or_default(),
+            maximized: from.get(&all, "maximized", Maximized::read).unwrap_or_default(),
+            minimised: from.get(&all, "minimised", Style::read).unwrap_or_default(),
+            win_key: from.get(&all, "win_key", WinKeyFor::read).unwrap_or_default(),
+            start: from.get(&all, "start", StartLayout::read),
+            frames: read_frames(from.get(&all, "banner_apps", Value::as_object)),
+            offers: from.get(&all, "offer_everything", Value::as_bool).unwrap_or(true),
+            options: Options::read(&from, &all),
+            widgets: Widgets::read(&from, &all),
+            zones: Zones::read(&from, &all),
+            // The dock spoke only this one when there was no such key.
+            speech: from.get(&all, "language", Speech::read).unwrap_or(Speech::Vietnamese),
+        };
+        (config, from.broken.get())
+    }
+
+    /// The new text of the file. What this version does not know is taken over from the text
+    /// it had `before`.
+    pub fn write(&self, before: &str) -> String {
+        let mut all = Reader::default().all(before);
+        // The last one is of a version in which others did not always see the dock.
+        ["banner_apps", "share", "offer_everything"].iter().for_each(|key| drop(all.remove(*key)));
+        let mut put = |key: &str, value: Option<Value>| value.map(|value| all.insert(key.into(), value));
+        put("pins", self.pins.as_ref().map(|pins| pins.iter().map(write_pin).collect()));
+        put("hover", Some(self.hover.key().into()));
+        put("maximized", Some(self.maximized.key().into()));
+        put("minimised", Some(self.minimised.key().into()));
+        put("win_key", Some(self.win_key.key().into()));
+        put("language", Some(self.speech.key().into()));
+        put("start", self.start.as_ref().map(StartLayout::write));
+        let frames = (self.frames != read_frames(None)).then(|| json!(self.frames));
+        put("banner_apps", frames);
+        put("offer_everything", (!self.offers).then(|| false.into()));
+        self.options.write(&mut all);
+        self.widgets.write(&mut all);
+        self.zones.write(&mut all);
+        format!("{:#}\n", Value::Object(all))
+    }
+
+    /// How everything is at first for those who read this language.
+    pub fn fresh(speech: Speech) -> Self {
+        let mut config = Self { speech, ..Self::default() };
+        if speech == Speech::English {
+            config.widgets.flip(Detail::Lunar);
+        }
+        config
+    }
+
+    /// Whoever has no such file yet has just got the dock.
+    pub fn load(file: &Path) -> Self {
+        if file.try_exists().is_ok_and(|there| !there) {
+            return Self::fresh(Speech::default());
+        }
+        file::load(file, Self::read)
+    }
+
+    pub fn save(&self, file: &Path) -> io::Result<()> {
+        file::replace(file, &self.write(&file::read(file).unwrap_or_default()))
+    }
+}
+
+fn read_frames(all: Option<&Object>) -> BTreeMap<String, bool> {
+    let Some(all) = all else { return BTreeMap::from([("zalo.exe".into(), true)]) };
+    all.iter().map(|(app, on)| (app.clone(), on.as_bool().unwrap_or(false))).collect()
+}
+
+fn read_pin(value: &Value) -> Option<Pin> {
+    let text = |key: &str| value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+    let open = text("open")?;
+    let name = text("name").unwrap_or_else(|| open.clone());
+    Some(Pin { name, app_id: text("app_id"), exe: text("exe"), open, icon: text("icon") })
+}
+
+fn write_pin(pin: &Pin) -> Value {
+    json!({ "name": pin.name, "app_id": pin.app_id, "exe": pin.exe, "open": pin.open, "icon": pin.icon })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dock-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn one_bad_value_leaves_the_others() {
+        let (config, broken) = Config::read(r#"{"hover":"xyz","maximized":"behind"}"#);
+        assert_eq!((config.hover, config.maximized, broken), (Hover::Drop, Maximized::Behind, true));
+        assert_eq!(Config::default().maximized, Maximized::Dodge);
+    }
+
+    #[test]
+    fn start_and_the_windows_key_are_remembered() {
+        let mut config =
+            Config { win_key: WinKeyFor::Windows, start: Some(StartLayout::default()), ..Config::default() };
+        config.frames.insert("a.exe".into(), false);
+        config.start.as_mut().unwrap().pin(&crate::apps::AppKey::new(Some("a"), ""));
+        assert_eq!(Config::read(&config.write("")), (config, false));
+        let (damaged, broken) = Config::read(r#"{"start":7,"win_key":"dock"}"#);
+        assert_eq!((damaged, broken), (Config::default(), true));
+    }
+
+    #[test]
+    fn an_offer_that_was_turned_down_stays_away() {
+        assert!(Config::default().offers);
+        let config = Config { offers: false, ..Config::default() };
+        assert_eq!(Config::read(&config.write("")), (config, false));
+    }
+
+    #[test]
+    fn a_bad_pin_is_skipped_alone() {
+        let (config, broken) = Config::read(r#"{"pins":[{"name":"A"},{"name":"B","open":"b.lnk","app_id":"b"},7]}"#);
+        let pins = config.pins.unwrap();
+        assert_eq!((pins.len(), &pins[0].open[..], broken), (1, "b.lnk", true));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_kept_as_a_copy() {
+        let dir = folder("broken");
+        let file = dir.join("config.json");
+        std::fs::write(&file, "{ oops").unwrap();
+        assert_eq!(Config::load(&file), Config::default());
+        assert_eq!(std::fs::read_to_string(dir.join("config.broken.json")).unwrap(), "{ oops");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_keys_survive_saving() {
+        let dir = folder("unknown");
+        let file = dir.join("config.json");
+        std::fs::write(&file, r#"{"later":[1,2],"hover":"lift"}"#).unwrap();
+        let mut config = Config::load(&file);
+        config.hover = Hover::Zoom;
+        config.save(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("later") && text.contains("zoom"));
+        assert_eq!(Config::load(&file).hover, Hover::Zoom);
+        assert!(!dir.join("config.broken.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_file_means_first_run() {
+        assert_eq!(Config::load(std::path::Path::new("Z:\\no\\config.json")), Config::fresh(Speech::English));
+        assert_eq!(Config::fresh(Speech::English).pins, None);
+    }
+
+    #[test]
+    fn an_empty_pin_list_stays_empty() {
+        let config = Config { pins: Some(vec![]), ..Default::default() };
+        assert_eq!(Config::read(&config.write("")), (config, false));
+    }
+
+    #[test]
+    fn everything_comes_back_as_saved() {
+        let pin = Pin {
+            name: "Zalo".into(),
+            app_id: None,
+            exe: Some("z.exe".into()),
+            open: "z.lnk".into(),
+            icon: Some("z.ico,0".into()),
+        };
+        let config =
+            Config { pins: Some(vec![pin]), hover: Hover::Off, maximized: Maximized::Behind, ..Config::default() };
+        assert_eq!(Config::read(&config.write("not json")), (config, false));
+    }
+}

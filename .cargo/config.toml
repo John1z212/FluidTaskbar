@@ -1,0 +1,3 @@
+# A new Windows does not have VCRUNTIME140.dll, and without it the dock would not even open.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,5 @@
+target/
+# Settings, notes and the log of a dock that runs from this folder.
+data/
+data-test/
+/*.exe

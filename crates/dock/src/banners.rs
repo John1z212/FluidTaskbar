@@ -1,0 +1,407 @@
+//! The notifications Windows would show on the screen, in the glass of the dock over the
+//! clock. Every button presses the one of Windows, which is still there but not seen.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use dock_core::{
+    apps::AppKey,
+    options::Toggle,
+    row::ItemKey,
+    toasts::{Press, Toast},
+};
+use dock_render::Align;
+use dock_system::{
+    actions::let_others_front,
+    toasts::{Toasts, usual_time},
+};
+
+use crate::{
+    board::{Card, L, R, WIDE},
+    content::Content,
+    news::{News, tell},
+    page::{FILL, Face, INK, LINE, Page, SOFT, Then, Width, block, id, text},
+    panels::Panel,
+    text_field::TextField,
+};
+
+/// So many are seen at once.
+const MOST: usize = 3;
+/// How long one stays at least once the pointer has left it.
+const AFTER: Duration = Duration::from_millis(2500);
+/// What nobody has seen for so long, as another panel is open, only goes on the list.
+const OLD: Duration = Duration::from_secs(20);
+/// After so long one that was put away, but is still there, is told to go once more.
+const STUBBORN: Duration = Duration::from_secs(3);
+const BUTTON: f32 = 32.0;
+const GAP: f32 = 6.0;
+/// Room for the button that sends an answer.
+const SEND: f32 = 74.0;
+
+struct Banner {
+    toast: Toast,
+    came: Instant,
+    /// `None` until it shows, and for what stays.
+    until: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct Banners {
+    watch: Option<Toasts>,
+    /// The apps with their own that it was told of.
+    apps: BTreeMap<String, bool>,
+    list: Vec<Banner>,
+    /// Those that were put away, and when. Windows may still have them for a moment.
+    gone: HashMap<u64, (Toast, Instant)>,
+}
+
+impl Banners {
+    pub fn any(&self) -> bool {
+        !self.list.is_empty()
+    }
+
+    fn get(&self, key: u64) -> Option<&Toast> {
+        self.list.iter().map(|banner| &banner.toast).find(|toast| toast.key == key)
+    }
+}
+
+impl Content {
+    /// Takes over the notifications of Windows, or gives them back.
+    pub fn want_banners(&mut self) {
+        let wanted = self.config.options[Toggle::Banners] && !cfg!(test);
+        if !wanted {
+            self.banners = Banners::default();
+        } else if self.banners.watch.is_none() {
+            self.banners.watch = Toasts::new(|heard| tell(News::Toasts(heard)));
+        }
+        if self.banners.apps != self.config.frames {
+            self.banners.apps = self.config.frames.clone();
+            self.banners.watch.iter().for_each(|watch| watch.set_apps(self.banners.apps.clone()));
+        }
+    }
+
+    /// Those that Windows would show now.
+    pub fn take_toasts(&mut self, toasts: Vec<Toast>, now: Instant) {
+        let Banners { list, gone, .. } = &mut self.banners;
+        gone.retain(|key, _| toasts.iter().any(|toast| toast.key == *key));
+        list.retain(|banner| toasts.iter().any(|toast| toast.key == banner.toast.key));
+        for toast in toasts.into_iter().filter(|toast| !gone.contains_key(&toast.key)) {
+            match list.iter_mut().find(|known| known.toast.key == toast.key) {
+                Some(known) => known.toast = toast,
+                None => list.push(Banner { toast, came: now, until: None }),
+            }
+        }
+        let answers = self.panels.answers.filter(|key| self.banners.get(*key).is_some());
+        self.panels.answers = answers;
+    }
+
+    /// Puts away what has been there long enough, but not while the pointer is on it or the
+    /// user types an answer. Returns when to come back.
+    pub fn mind_banners(&mut self, now: Instant, hovered: bool) -> Option<Instant> {
+        let (open, busy) = (self.panels.open.as_ref(), hovered || self.panels.answers.is_some());
+        let (shows, listed) = (open == Some(&Panel::Banner), open == Some(&Panel::Notes));
+        let (mut old, mut next) = (Vec::new(), None);
+        let mut at = |then: Instant| next = Some(next.map_or(then, |next: Instant| next.min(then)));
+        for (n, banner) in self.banners.list.iter_mut().enumerate() {
+            if shows && n < MOST {
+                let until = banner.until.get_or_insert_with(|| now + usual_time());
+                if busy {
+                    *until = (*until).max(now + AFTER);
+                }
+            }
+            let until = banner.until.unwrap_or(banner.came + OLD);
+            if banner.toast.urgent {
+            } else if now >= until || listed {
+                old.push(banner.toast.key);
+            } else {
+                at(until);
+            }
+        }
+        old.into_iter().for_each(|key| self.press_banner(key, Press::Away));
+        let Banners { watch, list, gone, .. } = &mut self.banners;
+        gone.retain(|key, (toast, since)| {
+            if now < *since + STUBBORN {
+                at(*since + STUBBORN);
+                return true;
+            }
+            if toast.urgent {
+                // Better once more than an alarm that nobody can end.
+                list.push(Banner { toast: toast.clone(), came: now, until: None });
+                return false;
+            }
+            *since = now;
+            at(now + STUBBORN);
+            watch.iter().for_each(|watch| watch.press(*key, Press::Away));
+            true
+        });
+        next
+    }
+
+    /// Whether one that has not been seen must not wait until another panel closes.
+    pub fn is_called(&self) -> bool {
+        self.banners.list.iter().any(|banner| banner.toast.urgent && banner.until.is_none())
+    }
+
+    /// Does what the user wants with one. It goes at once, whatever Windows still does.
+    fn press_banner(&mut self, key: u64, what: Press) {
+        let Banners { watch, list, gone, .. } = &mut self.banners;
+        let Some(at) = list.iter().position(|banner| banner.toast.key == key) else { return };
+        gone.insert(key, (list.remove(at).toast, Instant::now()));
+        if self.panels.answers == Some(key) {
+            self.panels.answers = None;
+        }
+        if let Some(watch) = watch {
+            if what != Press::Away {
+                // The app is opened by a program that the user has not touched.
+                let_others_front();
+            }
+            watch.press(key, what);
+        }
+    }
+
+    /// Sends what was typed below a notification.
+    pub fn answer(&mut self) -> Then {
+        let Some(key) = self.panels.answers else { return Then::Stay };
+        let typed = self.shelf.field.text().to_string();
+        if let Some(send) = self.banners.get(key).and_then(send_of) {
+            self.press_banner(key, Press::Button(send, Some(typed)));
+        }
+        Then::Stay
+    }
+
+    pub fn banner_page(&self, width: Width) -> Option<Page> {
+        let mut page = Page { over: Some(ItemKey::Clock), aside: true, keeps: Some(id("banner")), ..Page::default() };
+        let mut y = 8.0;
+        for (n, banner) in self.banners.list.iter().take(MOST).enumerate() {
+            let (toast, key, new) = (&banner.toast, banner.toast.key, page.parts.len());
+            if n > 0 {
+                page.put(("line", key), [L, y, R, y + 1.0], block(0.0, LINE));
+                y += 5.0;
+            }
+            let note = self.inbox.notes.list().iter().find(|note| note.app == toast.app && note.title == toast.title);
+            let known = self.start.apps.iter().find(|known| known.name == toast.app).map(|known| known.key.clone());
+            let own = (!toast.exe.is_empty()).then(|| AppKey::new(None, &toast.exe));
+            let icon = note.and_then(|note| self.icon_for(&note.app_id)).or(known).or(own);
+            let card = Card {
+                key: ("banner", key),
+                app: &toast.app,
+                title: &toast.title,
+                text: &toast.text,
+                when: String::new(),
+                icon,
+                ground: Face::Area,
+            };
+            y = self.card(
+                card,
+                y,
+                &mut page,
+                width,
+                move |content| {
+                    content.press_banner(key, Press::Body);
+                    Then::Stay
+                },
+                move |content| {
+                    content.press_banner(key, Press::Away);
+                    Then::Stay
+                },
+            );
+            y = self.put_buttons(toast, y, &mut page, width);
+            page.parts[new..].iter_mut().for_each(|part| part.slides = Some(n as u32));
+            if let Some(whole) = page.parts[new..].iter_mut().find(|part| part.id == id((("banner", key), "whole"))) {
+                whole.swipe = Some(Rc::new(move |content| {
+                    content.press_banner(key, Press::Away);
+                    Then::Stay
+                }));
+            }
+        }
+        page.size = (WIDE, y + 8.0);
+        self.banners.any().then_some(page)
+    }
+
+    /// The buttons of one from `top` down, and where an answer is typed. Returns where that ends.
+    fn put_buttons(&self, toast: &Toast, top: f32, page: &mut Page, width: Width) -> f32 {
+        let (key, mut y) = (toast.key, top);
+        let (answers, send) = (self.panels.answers == Some(key), send_of(toast));
+        let put = |page: &mut Page, n: usize, [l, t, r, b]: [f32; 4]| {
+            let mut button = toast.buttons[n].clone();
+            // Windows cannot know yet what is typed here.
+            button.on |= answers && send == Some(n) && !self.shelf.field.text().is_empty();
+            let named = |what| ("button", key, n, what);
+            let part = page.put(named("ground"), [l, t, r, b], block(9.0, FILL));
+            if button.on {
+                part.does(move |content| {
+                    let typed = content.panels.answers == Some(key);
+                    let typed = typed.then(|| content.shelf.field.text().to_string());
+                    content.press_banner(key, Press::Button(n, typed));
+                    Then::Stay
+                });
+            }
+            let ink = if button.on { INK } else { SOFT.map(|part| part * 0.6) };
+            page.put(
+                named("name"),
+                [l + 6.0, t, r - 6.0, b],
+                text(&*button.name, 12.5, 600, ink, r - l - 12.0, Align::Middle),
+            );
+        };
+        if let (Some((_, hint)), Some(send)) = (&toast.field, send) {
+            let place = [L, y, R - SEND - GAP, y + 36.0];
+            if answers {
+                self.shelf.field.put(page, place, '\u{E97A}', hint, self.caret(), width);
+            } else {
+                TextField::default().put(page, place, '\u{E97A}', hint, (self.caret().0, false), width);
+                page.put(("answer", key), place, Face::Area).does(move |content| {
+                    (content.panels.answers, content.shelf.field) = (Some(key), TextField::default());
+                    content.panels.wake_caret();
+                    Then::Stay
+                });
+            }
+            put(page, send, [R - SEND, y, R, y + 36.0]);
+            y += 36.0 + GAP;
+        }
+        let others: Vec<usize> = (0..toast.buttons.len()).filter(|n| Some(*n) != send).collect();
+        for row in others.chunks(3) {
+            let wide = (R - L + GAP) / row.len() as f32;
+            for (at, n) in row.iter().enumerate() {
+                let l = L + at as f32 * wide;
+                put(page, *n, [l, y, l + wide - GAP, y + BUTTON]);
+            }
+            y += BUTTON + GAP;
+        }
+        y
+    }
+}
+
+/// The button that sends what was typed: the one after the field.
+fn send_of(toast: &Toast) -> Option<usize> {
+    let (field, _) = toast.field.as_ref()?;
+    toast.buttons.iter().position(|button| button.part > *field)
+}
+
+#[cfg(test)]
+mod tests {
+    use dock_core::toasts::Button;
+
+    use super::*;
+    use crate::panels::tests::{content, says, write};
+
+    fn toast(key: u64, urgent: bool) -> Toast {
+        let button = |part, name: &str| Button { part, name: name.into(), on: true };
+        Toast {
+            key,
+            app: "Chat".into(),
+            title: format!("Bạn {key}"),
+            text: "Tối nay?".into(),
+            urgent,
+            buttons: vec![button(5, "Gửi"), button(7, "Mở")],
+            field: Some((4, "Trả lời".into())),
+            whole: 0,
+            exe: String::new(),
+            cross: Some(3),
+        }
+    }
+
+    #[test]
+    fn a_banner_goes_by_itself_but_not_under_the_pointer_and_an_alarm_stays() {
+        let (mut content, now) = (content().0, Instant::now());
+        content.take_toasts(vec![toast(1, false), toast(2, true)], now);
+        assert!(content.is_called(), "an alarm comes over whatever is open");
+        content.panels.open = Some(Panel::Banner);
+        let until = content.mind_banners(now, false).unwrap();
+        assert_eq!(until, now + usual_time());
+        assert!(!content.is_called());
+        let late = until + Duration::from_secs(60);
+        content.mind_banners(late, true);
+        assert_eq!(content.banners.list.len(), 2, "the pointer is on it");
+        assert_eq!(content.mind_banners(late, false), Some(late + AFTER));
+        content.mind_banners(late + AFTER, false);
+        assert_eq!(content.banners.list.iter().map(|one| one.toast.key).collect::<Vec<_>>(), [2]);
+        // Windows still has it for a moment.
+        content.take_toasts(vec![toast(1, false), toast(2, true)], late + AFTER);
+        assert_eq!(content.banners.list.len(), 1);
+        // An alarm that does not end after a click comes back.
+        content.press_banner(2, Press::Away);
+        assert!(!content.banners.any());
+        content.mind_banners(Instant::now() + STUBBORN, false);
+        assert!(content.banners.any());
+        content.take_toasts(Vec::new(), now);
+        assert!(!content.banners.any() && content.banners.gone.is_empty());
+    }
+
+    #[test]
+    fn what_waits_too_long_behind_another_panel_only_goes_on_the_list() {
+        let (mut content, now) = (content().0, Instant::now());
+        content.take_toasts(vec![toast(1, false)], now);
+        content.panels.open = Some(Panel::Settings);
+        assert_eq!(content.mind_banners(now, false), Some(now + OLD));
+        content.mind_banners(now + OLD, false);
+        assert!(!content.banners.any());
+        content.banners.gone.clear();
+        content.take_toasts(vec![toast(3, false)], now);
+        content.panels.open = Some(Panel::Notes);
+        content.mind_banners(now, false);
+        assert!(!content.banners.any(), "the list shows it already");
+    }
+
+    #[test]
+    fn three_are_seen_and_an_answer_takes_the_keyboard() {
+        let (mut content, now) = (content().0, Instant::now());
+        content.take_toasts((1..=4).map(|key| toast(key, false)).collect(), now);
+        content.panels.open = Some(Panel::Banner);
+        let width = &mut |text: &str, size: f32, _: u16| text.chars().count() as f32 * size * 0.5;
+        let page = content.banner_page(width).unwrap();
+        let titles = says(&page).into_iter().filter(|text| text.starts_with("Bạn")).collect::<Vec<_>>();
+        assert_eq!(titles, ["Bạn 1", "Bạn 2", "Bạn 3"]);
+        assert!(!content.panels.wants_keys(), "it must not take the keyboard from the user");
+        let field = page.parts.iter().find(|part| part.id == id(("answer", 1_u64))).unwrap();
+        field.click.clone().unwrap()(&mut content);
+        assert!(content.panels.wants_keys());
+        write(&mut content, "có");
+        assert_eq!(content.shelf.field.text(), "có");
+        content.add_typed();
+        assert!(!content.panels.wants_keys());
+        assert_eq!(content.banners.list.len(), 3);
+        assert_eq!(content.banners.gone.keys().collect::<Vec<_>>(), [&1]);
+    }
+
+    #[test]
+    fn a_program_that_is_nowhere_else_has_its_icon_on_its_banner() {
+        let mut content = content().0;
+        content.take_toasts(vec![Toast { exe: r"D:\Lạ\La.exe".into(), ..toast(1, false) }], Instant::now());
+        content.panels.open = Some(Panel::Banner);
+        let page = content.banner_page(&mut |_: &str, _: f32, _: u16| 50.0).unwrap();
+        let app = page.parts.iter().find_map(|part| if let Face::Icon(app) = &part.face { Some(app) } else { None });
+        assert!(content.start.order(app.unwrap(), 32).is_some());
+        let store = AppKey::new(Some("Some.App_1!x"), "");
+        assert!(content.start.order(&store, 32).is_none(), "there is no file to take it from");
+    }
+
+    #[test]
+    fn a_banner_is_pushed_away_to_the_right() {
+        let (mut content, now) = (content().0, Instant::now());
+        content.take_toasts(vec![toast(1, false), toast(2, false)], now);
+        content.panels.open = Some(Panel::Banner);
+        let page = content.banner_page(&mut |text: &str, _: f32, _: u16| text.len() as f32 * 6.0).unwrap();
+        let bubble = &mut content.panels.bubble;
+        bubble.show(page, 0.0, 900.0, |_| None);
+        let x = |bubble: &crate::bubble::Bubble, key: u64| {
+            let icon = id((("banner", key), "icon"));
+            bubble.parts().find(|shown| shown.part.id == icon).unwrap().rect[0]
+        };
+        while bubble.step(0.01) {}
+        let rest = (x(bubble, 1), x(bubble, 2));
+        let mut push = |by: f32| {
+            bubble.pointer(Some((150.0, 20.0)));
+            bubble.press(true, false);
+            bubble.pointer(Some((150.0 + by, 20.0)));
+            bubble.step(0.01);
+            assert_eq!((x(bubble, 1), x(bubble, 2)), (rest.0 + by.max(0.0), rest.1), "only the held one moves");
+            bubble.press(false, false)
+        };
+        assert!(push(40.0).is_none(), "not far enough");
+        push(90.0).unwrap()(&mut content);
+        assert_eq!(content.banners.list.iter().map(|one| one.toast.key).collect::<Vec<_>>(), [2]);
+    }
+}
