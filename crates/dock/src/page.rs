@@ -221,7 +221,7 @@ impl Page {
 
 pub fn text(text: impl Into<String>, size: f32, weight: u16, colour: [f32; 4], widest: f32, align: Align) -> Face {
     let line = TextLine { text: text.into(), size, weight, colour, symbol: false };
-    Face::Text(TextBlock { lines: vec![line], align, widest: Some(widest), sign: None })
+    Face::Text(TextBlock { lines: vec![line], align, widest: Some(widest), ..Default::default() })
 }
 
 pub fn symbol(which: char, size: f32, colour: [f32; 4]) -> Face {

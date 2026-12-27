@@ -6,7 +6,7 @@ use std::{path::PathBuf, process::Command, time::Instant};
 use dock_core::{
     dates::day_number,
     desk::Reminder,
-    options::Toggle,
+    options::{Font, Toggle},
     rates::Price,
     speech::{Speech, speak},
     start::{StartApp, StartLayout},
@@ -14,7 +14,7 @@ use dock_core::{
     widgets::{City, Detail, Place, Widget},
     wifi::{Lock, Network},
 };
-use dock_render::{Sprites, TextLine};
+use dock_render::{Family, Sprites, TextLine, families};
 use dock_system::{
     bluetooth::{Friend, Kind},
     busy::Load,
@@ -254,6 +254,19 @@ fn pages(content: &mut Content, full: bool, wide: &mut dyn FnMut(&str, f32, u16)
         }
         all.push((format!("settings {tab:?} open {what}"), content.settings_page(wide)));
     }
+    let used = content.config.options.font.clone();
+    let families = ["Segoe UI Variable Display", "JetBrainsMono Nerd Font Propo"];
+    let family = |name| Family { font: Font::new(name).unwrap(), viet: false };
+    content.config.options.font = Font::new("A Font That Is Gone").unwrap();
+    content.go_to(Tab::Icons, 0);
+    all.push((format!("settings, own font {what}"), content.settings_page(wide)));
+    content.list_fonts(true);
+    content.take_fonts(families.map(family).to_vec());
+    for typed in ["", "zzzz"] {
+        write(content, typed);
+        all.push((format!("settings, fonts {typed} {what}"), content.settings_page(wide)));
+    }
+    content.config.options.font = used;
     for group in 0..8 {
         content.go_to(Tab::Widgets, group);
         all.push((format!("settings, widgets {group} {what}"), content.settings_page(wide)));
@@ -334,11 +347,20 @@ fn is_vietnamese(text: &str) -> bool {
 }
 
 fn all_fits(speech: Speech) {
+    let wrong = unfit(speech, Font::default());
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// What does not fit in this font.
+fn unfit(speech: Speech, font: Font) -> Vec<String> {
     speak(speech);
+    let smallest = if font == Font::default() { 1.0 } else { SMALLER };
     let mut wrong: Vec<String> = Vec::new();
     // This opens COM, which the texts need.
     let (mut content, _) = content();
     let mut sprites = Sprites::new(&Device::for_monitor(Default::default()).unwrap()).unwrap();
+    sprites.set_font(&font);
+    content.config.options.font = font;
     content.config.start = Some(StartLayout::default());
     content.config.speech = speech;
     let mut width = |text: &str, size: f32, weight: u16| {
@@ -381,7 +403,7 @@ fn all_fits(speech: Speech) {
                     wrong.push(format!("{name}: \"{words}\" is not English"));
                 }
                 let room = block.widest.unwrap_or(f32::MAX);
-                if wide > room + 0.5 {
+                if wide > room / smallest + 0.5 {
                     wrong.push(format!("{name}: \"{words}\" is {wide:.0} wide and has {room:.0}"));
                 }
             }
@@ -392,7 +414,47 @@ fn all_fits(speech: Speech) {
     }
     wrong.sort();
     wrong.dedup();
+    wrong
+}
+
+/// In a font that runs wider a line becomes a little smaller, but not below this.
+const SMALLER: f32 = 0.7;
+
+fn all_fits_in(fonts: impl Iterator<Item = Font>) {
+    let mut wrong = Vec::new();
+    for font in fonts {
+        for speech in [Speech::Vietnamese, Speech::English] {
+            wrong.extend(unfit(speech, font.clone()).into_iter().map(|one| format!("{}: {one}", font.family())));
+        }
+    }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The language is one for the whole program, and other tests run beside this one.
+fn alone(test: &str) {
+    let mut own = Command::new(std::env::current_exe().unwrap());
+    let done = own.args(["--exact", test, "--ignored"]).output().unwrap();
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(done.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&done.stderr));
+}
+
+/// Those that run widest, reach farthest aside or lack letters.
+#[test]
+fn everything_fits_in_other_fonts() {
+    alone("fits::everything_fits_in_other_fonts_alone");
+}
+
+#[test]
+#[ignore = "run by the one above, in a program of its own"]
+fn everything_fits_in_other_fonts_alone() {
+    let names = ["Sitka Text", "Cascadia Code", "Comic Sans MS", "Segoe Script", "Gabriola"];
+    all_fits_in(names.into_iter().filter_map(Font::new));
+}
+
+#[test]
+#[ignore = "takes a minute: every font of this computer"]
+fn everything_fits_in_every_font() {
+    all_fits_in(families().unwrap().into_iter().map(|family| family.font));
 }
 
 #[test]
@@ -400,13 +462,9 @@ fn everything_fits_in_vietnamese() {
     all_fits(Speech::Vietnamese);
 }
 
-/// The language is one for the whole program, and other tests run beside this one.
 #[test]
 fn everything_fits_in_english() {
-    let mut own = Command::new(std::env::current_exe().unwrap());
-    let done = own.args(["--exact", "fits::everything_fits_in_english_alone", "--ignored"]).output().unwrap();
-    let said = String::from_utf8_lossy(&done.stdout);
-    assert!(done.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&done.stderr));
+    alone("fits::everything_fits_in_english_alone");
 }
 
 #[test]

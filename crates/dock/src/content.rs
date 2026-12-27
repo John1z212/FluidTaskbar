@@ -674,7 +674,7 @@ impl Content {
             if let ItemKey::Window(_, id) = cell.key {
                 let line = TextLine { text: title(id), size: 12.0, weight: 400, colour: INK, symbol: false };
                 let widest = Some(row.title - TITLE_SPACE);
-                let block = TextBlock { lines: vec![line], align: Align::Left, widest, sign: None };
+                let block = TextBlock { lines: vec![line], align: Align::Left, widest, ..Default::default() };
                 self.titles.insert(id, sprites.text(&block, scale)?);
             }
         }

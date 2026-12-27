@@ -11,6 +11,8 @@ const READING: f32 = 0.25;
 const LEAVING: f32 = 0.15;
 /// For so long it waits for a window that does not come back.
 const LANDING: f32 = 0.6;
+/// For so long at most the picture stays over a window that is back but has not drawn itself yet.
+const BLANK: f32 = 0.5;
 /// The picture gives way to the window in this time.
 const FADE: f32 = 0.09;
 
@@ -18,6 +20,8 @@ const FADE: f32 = 0.09;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen {
     Open,
+    /// Open, but still without what is in it.
+    Blank,
     Minimised,
     Gone,
 }
@@ -187,7 +191,10 @@ impl Air {
         for at in (0..self.trips.len()).rev() {
             let trip = &mut self.trips[at];
             trip.time += dt;
-            let (now, time) = (seen(trip.window), trip.time);
+            let (mut now, time) = (seen(trip.window), trip.time);
+            if now == Seen::Blank && (trip.stage != Landing || time > BLANK) {
+                now = Seen::Open;
+            }
             let ends = match trip.stage {
                 _ if now == Seen::Gone => true,
                 // It never went.
@@ -298,6 +305,24 @@ mod tests {
         assert!((0.3..0.7).contains(&air.alpha(A)), "{}", air.alpha(A));
         assert_eq!(air.step(FADE, |_| Seen::Open), [Drop(A)]);
         assert!(air.is_empty());
+    }
+
+    #[test]
+    fn its_picture_stays_until_the_window_has_drawn_itself() {
+        let landing = || {
+            let mut air = Air::default();
+            air.ask(A, true, true);
+            air.read(A, true);
+            air.over(A);
+            air
+        };
+        let mut air = landing();
+        assert_eq!(step(&mut air, 0.3, Seen::Blank), []);
+        assert_eq!(air.alpha(A), 1.0, "an empty window would show through");
+        air.step(FRAME, |_| Seen::Open);
+        assert_eq!(step(&mut air, 0.2, Seen::Open), [Drop(A)]);
+        let mut air = landing();
+        assert_eq!(step(&mut air, 1.0, Seen::Blank), [Drop(A)], "one that never does is shown as it is");
     }
 
     #[test]

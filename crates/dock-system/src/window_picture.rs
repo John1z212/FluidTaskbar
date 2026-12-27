@@ -1,9 +1,14 @@
 //! What a window looks like, also once it is minimised: Windows keeps its last picture and lends
 //! it to other windows. The window itself is never asked, so it may hang.
 
-use std::{mem::size_of, thread};
+use std::{
+    mem::size_of,
+    sync::mpsc::{Receiver, Sender, TryRecvError, channel},
+    thread,
+    time::{Duration, Instant},
+};
 
-use dock_core::{WindowId, geometry::Rect};
+use dock_core::{WindowId, air::Seen, geometry::Rect};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -15,7 +20,10 @@ use windows::{
     core::{Owned, Result, w},
 };
 
-use crate::thumbnails::{Place, Thumbnails};
+use crate::{
+    thumbnails::{Place, Thumbnails},
+    window_list::state_of,
+};
 
 /// Far left of every screen.
 const NOWHERE: i32 = -30_000;
@@ -33,6 +41,72 @@ pub struct Picture<'a> {
 pub fn read(id: WindowId, done: impl FnOnce(Option<Picture>) + Send + 'static) {
     // Without a thread `done` is dropped, and the window goes without an effect.
     let _ = thread::Builder::new().name("window picture".into()).spawn(move || with_picture(id, done));
+}
+
+/// Enough to tell a window from an empty one, and too few to cost anything.
+const FEW: (i32, i32) = (96, 60);
+/// Some show what they were for a moment, and only then are empty.
+const STEADY: Duration = Duration::from_millis(60);
+/// After this long nobody waits for the window any more.
+const PATIENCE: Duration = Duration::from_millis(700);
+
+/// Tells when a window that comes back has drawn itself: Windows shows it at once, but what is in
+/// it comes up to a tenth of a second later, with a browser for instance. Made while it is still
+/// minimised.
+pub struct Return {
+    back: Sender<()>,
+    drawn: Receiver<()>,
+}
+
+impl Return {
+    pub fn of(id: WindowId) -> Self {
+        let ((back, told), (done, drawn)) = (channel(), channel());
+        // Without a thread `done` is dropped, and nobody waits.
+        let _ = thread::Builder::new().name("window return".into()).spawn(move || {
+            let Ok(host) = Host::new() else { return };
+            let mut lent = Thumbnails::new(host.0);
+            let mut look = || Drawing::of(id, &host, &mut lent, FEW).map(|all| all.bgra().to_vec());
+            let Ok(was) = look() else { return };
+            // Fails once the picture is on its way back into the dock.
+            if told.recv().is_err() {
+                return;
+            }
+            let (until, mut since) = (Instant::now() + PATIENCE, None);
+            while Instant::now() < until && state_of(id) != Seen::Gone {
+                // Each look waits for the next frame of Windows.
+                let Ok(now) = look() else { break };
+                let drawn = state_of(id) == Seen::Open && is_drawn(&was, &now);
+                since = since.filter(|_| drawn).or_else(|| drawn.then(Instant::now));
+                if since.is_some_and(|since| since.elapsed() >= STEADY) {
+                    break;
+                }
+            }
+            let _ = done.send(());
+        });
+        Self { back, drawn }
+    }
+
+    /// The window was just told to come back.
+    pub fn begin(&self) {
+        let _ = self.back.send(());
+    }
+
+    pub fn is_drawn(&self) -> bool {
+        self.drawn.try_recv() != Err(TryRecvError::Empty)
+    }
+}
+
+/// Whether `now` shows about as much as `was`. It need not be the same: a film goes on.
+fn is_drawn(was: &[u8], now: &[u8]) -> bool {
+    let pixels = |all: &[u8]| all.as_chunks::<4>().0.to_vec();
+    let apart = |a: &[u8; 4], b: &[u8; 4]| (0..3).any(|i| a[i].abs_diff(b[i]) > 12);
+    let edges = |all: &[[u8; 4]]| {
+        all.chunks(FEW.0 as usize).flat_map(|row| row.windows(2)).filter(|two| apart(&two[0], &two[1])).count()
+    };
+    let (was, now) = (pixels(was), pixels(now));
+    let other = was.iter().zip(&now).filter(|(a, b)| apart(a, b)).count();
+    let (much, there) = (edges(&was), edges(&now));
+    other * 50 <= was.len() || (much * 50 > was.len() && there * 10 >= much * 7)
 }
 
 /// Clearing away what it took is the slowest part of it all, so `done` does not wait for that.
@@ -202,6 +276,43 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
         assert!(with_picture(id, |picture| picture.is_none()));
         assert!(state_of(id) == Seen::Gone && !exists(id) && returns_to(id, size).is_none());
+    }
+
+    #[test]
+    fn an_empty_window_is_not_drawn_yet() {
+        let few = (FEW.0 * FEW.1) as usize;
+        let of = |colour: &dyn Fn(usize) -> u8| (0..few).flat_map(|i| [colour(i), 40, 90, 0]).collect::<Vec<u8>>();
+        let (page, empty) = (of(&|i| if i % 5 < 2 { 230 } else { 20 }), of(&|_| 32));
+        assert!(is_drawn(&page, &page) && is_drawn(&empty, &empty));
+        assert!(!is_drawn(&page, &empty) && !is_drawn(&empty, &of(&|_| 250)));
+        // Only its upper part.
+        assert!(!is_drawn(&page, &of(&|i| if i < few / 3 && i % 5 < 2 { 230 } else { 20 })));
+        // It moved on meanwhile.
+        assert!(is_drawn(&page, &of(&|i| if i % 5 > 2 { 230 } else { 20 })));
+    }
+
+    #[test]
+    fn a_window_that_comes_back_is_told_and_one_that_does_not_holds_nobody_up() {
+        let hwnd = coloured(0x3264c8, (300, 220));
+        // SAFETY: This thread's own window.
+        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        pump(300);
+        let back = Return::of(hwnd.0 as isize);
+        pump(200);
+        assert!(!back.is_drawn(), "nobody asked it to come back");
+        back.begin();
+        pump(100);
+        assert!(!back.is_drawn(), "it is still minimised");
+        // SAFETY: This thread's own window.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        pump(300);
+        assert!(back.is_drawn());
+        let gone = Return::of(hwnd.0 as isize);
+        gone.begin();
+        // SAFETY: This thread's own window.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+        pump(200);
+        assert!(gone.is_drawn());
     }
 
     #[test]

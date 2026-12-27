@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
-    mem::take,
+    mem::{replace, take},
 };
 
 use dock_core::{geometry::Rect, options::Font};
@@ -220,9 +220,19 @@ impl Sprites {
         self.set_icon(key, &exact, Some(&large))
     }
 
-    /// Every text is written in this one from now on.
-    pub fn set_font(&mut self, font: Font) {
-        self.writer.font = font;
+    /// Every text is written in this one from now on. Returns whether that is another one.
+    pub fn set_font(&mut self, font: &Font) -> bool {
+        replace(&mut self.writer.font, font.clone()) != *font
+    }
+
+    /// Whether the font of the dock was not there and is now.
+    pub fn font_came(&self) -> bool {
+        self.writer.font_came()
+    }
+
+    /// Fonts came or went.
+    pub fn renew_fonts(&mut self) {
+        self.writer.renew_fonts();
     }
 
     /// How wide a line of text is, in units of 1/96 inch, spaces at its end included.
@@ -238,7 +248,8 @@ impl Sprites {
             (&line.text, line.symbol, line.size.to_bits(), line.weight, bits(line.colour)).hash(&mut hasher);
         }
         block.sign.map(|(sign, colour)| (sign, bits(colour))).hash(&mut hasher);
-        (block.align, block.widest.map(f32::to_bits), scale.to_bits(), self.writer.font).hash(&mut hasher);
+        let font = block.font.as_ref().unwrap_or(&self.writer.font);
+        (block.align, block.widest.map(f32::to_bits), scale.to_bits(), font, self.writer.turn()).hash(&mut hasher);
         let key = SpriteKey(hasher.finish());
         if !self.has(key) {
             if let Some((sign, colour)) = block.sign {
@@ -489,7 +500,7 @@ mod tests {
 
     fn text(sprites: &mut Sprites, text: &str) -> SpriteKey {
         let line = TextLine { text: text.into(), size: 12.0, weight: 400, colour: [1.0; 4], symbol: false };
-        let block = TextBlock { lines: vec![line], align: Align::Left, widest: None, sign: None };
+        let block = TextBlock { lines: vec![line], align: Align::Left, ..Default::default() };
         sprites.text(&block, 1.0).unwrap().0
     }
 

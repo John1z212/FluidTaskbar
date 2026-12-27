@@ -2,7 +2,7 @@
 //! app, Start. Lengths are in units of 1/96 inch, measured from the middle of the bar and its
 //! top at rest, like everything in `scene`.
 
-use std::{cmp::Ordering, path::PathBuf, rc::Rc};
+use std::{cmp::Ordering, mem::take, path::PathBuf, rc::Rc};
 
 use dock_core::{apps::AppKey, geometry::HEIGHT, row::ItemKey, spring::Spring, zones::Block};
 use dock_render::{SpriteKey, TextBlock};
@@ -253,7 +253,7 @@ impl Bubble {
         } else if self.page.as_ref().is_none_or(|old| old.views != page.views) {
             self.scroll.iter_mut().for_each(|scroll| scroll.snap(0.0));
         }
-        self.take_over(std::mem::take(&mut page.parts), (wide, tall), picture);
+        self.take_over(take(&mut page.parts), (wide, tall), picture);
         self.send_off(keeps, sight, seen.filter(|_| keeps), page.views[0].is_some());
 
         let first = page.first;
@@ -302,13 +302,18 @@ impl Bubble {
         (wide, tall): (f32, f32),
         mut picture: impl FnMut(&TextBlock) -> Option<Picture>,
     ) {
-        self.parts.iter_mut().for_each(|live| live.leaving = true);
+        let mut old: Vec<_> =
+            take(&mut self.parts).into_iter().map(|live| Some(Live { leaving: true, ..live })).collect();
+        // Most stand in the same order as before: the next one is looked for first.
+        let (count, mut next, mut new) = (old.len(), 0, Vec::with_capacity(parts.len()));
         let mut flying = 0;
         for part in parts {
             let [l, t, r, b] = part.rect;
             let to = [(l + r) / 2.0 - wide, (t + b) / 2.0 - tall, (r - l) / 2.0, (b - t) / 2.0];
-            let known = self.parts.iter().position(|live| live.leaving && live.part.id == part.id);
-            let known = known.map(|at| self.parts.remove(at));
+            let same = |at: &usize| old[*at].as_ref().is_some_and(|live| live.part.id == part.id);
+            let known = (next..count).chain(0..next).find(same);
+            next = known.map_or(next, |at| at + 1);
+            let known = known.and_then(|at| old[at].take());
             // One that is seen must not go out while it says something else. New ones come
             // with `fill`.
             let text = match &part.face {
@@ -340,8 +345,9 @@ impl Bubble {
             if live.part.jumps {
                 snap(&mut live.place, to);
             }
-            self.parts.push(live);
+            new.push(live);
         }
+        self.parts = old.into_iter().flatten().chain(new).collect();
     }
 
     /// Has what is not on the new page fade, or slide out one after the other. The bubble

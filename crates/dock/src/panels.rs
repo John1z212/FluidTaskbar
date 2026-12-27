@@ -39,7 +39,6 @@ use crate::{
     },
     news::{News, tell},
     page::{Does, Face, INK, Page, Then, id},
-    settings::Tab,
     text_field::TextField,
     widgets::{Room, hint},
 };
@@ -453,7 +452,7 @@ impl Content {
     fn field(&mut self) -> Option<&mut TextField> {
         match self.panels.open {
             Some(Panel::Start) => Some(self.start.typing()),
-            Some(Panel::Settings) if self.settings.tab == Tab::Widgets => Some(&mut self.settings.field),
+            Some(Panel::Settings) if self.finds_in_settings() => Some(&mut self.settings.field),
             Some(Panel::Notes) => Some(&mut self.shelf.field),
             Some(Panel::Banner) if self.panels.answers.is_some() => Some(&mut self.shelf.field),
             Some(Panel::Widget(widget)) if self.types_in(widget) => Some(&mut self.shelf.field),
@@ -492,6 +491,7 @@ impl Content {
         let (cities, board) = (self.panels.open == Some(Panel::Widget(Widget::Cities)), self.is_board_open());
         let (answers, today) = (self.panels.answers.is_some(), self.shelf.known.today());
         let away = self.inbox.day != today;
+        let fonts = settings && self.settings.lists;
         let in_room = self.panels.open == Some(Panel::Widget(Widget::Quick)) && self.shelf.room != Room::All;
         match (key, self.field()) {
             (VK_ESCAPE, _) if starts => return Some(Rc::new(Content::go_back)),
@@ -511,6 +511,7 @@ impl Content {
                 *field = TextField::default();
                 self.field_changed();
             }
+            (VK_ESCAPE, _) if fonts => return Some(Rc::new(|content| content.list_fonts(false))),
             (VK_ESCAPE, Some(field)) if board && !field.text().is_empty() => self.type_anew(),
             (VK_ESCAPE, _) if board && away => self.inbox.day = today,
             (VK_ESCAPE, Some(_)) if answers => {
@@ -666,7 +667,7 @@ impl Content {
             return true;
         };
         let lines = vec![TextLine { text, size: 12.0, weight: 400, colour: INK, symbol: false }];
-        let block = TextBlock { lines, align: Align::Middle, widest: Some(260.0), sign: None };
+        let block = TextBlock { lines, align: Align::Middle, widest: Some(260.0), ..Default::default() };
         tip.text = sprites.text(&block, self.scale).ok();
         if tip.alpha.x < 0.05 {
             tip.x.snap(middle);
@@ -794,6 +795,7 @@ pub mod tests {
         apps::{Apps, Window},
         clock::{day_at, hour_text, time_text},
         config::Config,
+        options::Font,
         row::{Fit, Part as RowPart, row},
         start::{StartApp, StartLayout},
         taskband::buttons,
@@ -802,6 +804,7 @@ pub mod tests {
         wifi::{Lock, Network},
         zones::Block,
     };
+    use dock_render::Family;
     use dock_system::{
         everything::{Alone, Got, Hit},
         gpu::{Device, Pixels},
@@ -820,6 +823,7 @@ pub mod tests {
     use crate::{
         grip::LetGo,
         page::{Face, Grip, Page, Part, PartId, id},
+        settings::Tab,
         sources::OWN,
         start::{Over, StartNews, View},
         widgets::Small,
@@ -1396,7 +1400,7 @@ pub mod tests {
     }
 
     #[test]
-    fn the_settings_take_letters_only_among_the_widgets() {
+    fn the_settings_take_letters_only_among_the_widgets_and_the_fonts() {
         let (mut content, _) = content();
         content.panels.open = Some(Panel::Settings);
         write(&mut content, "a");
@@ -1641,6 +1645,57 @@ pub mod tests {
         let field = part(&content, id("field of colours")).slide.unwrap();
         (field.sets)(&mut content, [0.0, 0.5], true);
         assert!(matches!(content.config.options.skin.tint, Paint::Own(_)));
+    }
+
+    #[test]
+    fn any_font_of_the_computer_can_be_found_and_chosen() {
+        let (mut content, _) = content();
+        let font = |name: &str| Font::new(name).unwrap();
+        let family = |(name, viet): (&str, bool)| Family { font: font(name), viet };
+        let all = || [("Arial", true), ("Comic Sans MS", false), ("Segoe UI", true)].map(family).to_vec();
+        let part = |content: &Content, id: PartId| {
+            let page = content.settings_page(&mut wide);
+            page.parts.into_iter().find(|part| part.id == id).unwrap()
+        };
+        let names = |content: &Content| -> Vec<String> {
+            let parts = content.settings_page(&mut wide).parts;
+            let name = |part: &Part| match &part.face {
+                Face::Text(block) => block.font.as_ref().map(|font| {
+                    assert_eq!(font.family(), block.lines[0].text, "it is written in itself");
+                    block.lines[0].text.clone()
+                }),
+                _ => None,
+            };
+            parts.iter().filter_map(name).collect()
+        };
+        content.open_settings();
+        content.go_to(Tab::Icons, 0);
+        let opens = part(&content, id(("pick", "Phông chữ", "Tất cả font"))).click.unwrap();
+        assert!(opens(&mut content) == Then::Stay && names(&content).is_empty(), "they are still read");
+        // The dock is written in one that is not among them.
+        content.config.options.font = font("Gone");
+        content.take_fonts(all());
+        assert_eq!(names(&content), ["Gone", "Arial", "Comic Sans MS", "Segoe UI"]);
+        write(&mut content, "sans");
+        assert_eq!(names(&content), ["Comic Sans MS"]);
+        part(&content, id(("font", "Comic Sans MS"))).click.unwrap()(&mut content);
+        assert_eq!(content.config.options.font, font("Comic Sans MS"));
+        assert!(content.wants.look && content.wants.save && content.settings.lists, "the next one can be tried");
+        write(&mut content, "zz");
+        assert!(names(&content).is_empty());
+        // Back one step at a time.
+        assert!(press(&mut content, VK_ESCAPE).is_none() && names(&content).len() == 4);
+        assert!(press(&mut content, VK_ESCAPE) == Some(Then::Stay) && !content.settings.lists);
+        write(&mut content, "a");
+        assert_eq!(content.settings.field.text(), "");
+        // The one in use has its name among the usual ones.
+        part(&content, id(("on", "Phông chữ", "")));
+        part(&content, id(("pick", "Phông chữ", "Comic Sans MS")));
+        assert!(press(&mut content, VK_ESCAPE) == Some(Then::Close));
+        // One that Windows cannot name does no harm, nor does none at all.
+        content.list_fonts(true);
+        content.take_fonts(Vec::new());
+        assert!(names(&content).is_empty());
     }
 
     #[test]

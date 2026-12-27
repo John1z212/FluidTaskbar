@@ -704,7 +704,7 @@ pub fn face(
         let line =
             |text: &str, size, weight, colour| TextLine { text: text.into(), size, weight, colour, symbol: false };
         let lines = vec![line(first, 13.0, 600, INK), line(second, 12.0, 400, SOFT)];
-        Face::Text(TextBlock { lines, align: Align::Left, widest: Some(widest), sign: None })
+        Face::Text(TextBlock { lines, align: Align::Left, widest: Some(widest), ..Default::default() })
     };
     let mut wide = |first: &str, second: &str| width(first, 13.0, 600).max(width(second, 12.0, 400)).ceil() + 1.0;
     let end = match widget {

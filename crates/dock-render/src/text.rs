@@ -14,9 +14,11 @@ use windows::{
         },
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     },
-    core::{Error, HSTRING, Result, w},
+    core::{Error, HSTRING, Interface, Result, w},
 };
 use windows_numerics::Vector2;
+
+use crate::fonts::{Face, Fonts};
 
 /// One line in one look.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +50,8 @@ pub struct TextBlock {
     pub widest: Option<f32>,
     /// Stands there instead of the lines, in this colour.
     pub sign: Option<(Sign, [f32; 4])>,
+    /// Written in this font instead of the one of the dock.
+    pub font: Option<Font>,
 }
 
 /// So many texts are written on one paper, below each other.
@@ -57,17 +61,24 @@ const KEPT: u32 = 512 * 512;
 
 /// So many ways to write are kept: about what the dock, a page of settings and Start need.
 const FORMATS: usize = 64;
+/// No line is as wide as that.
+const WIDEST: f32 = 1.0e5;
+/// How much smaller a line may become to fit.
+const SMALLEST: f32 = 0.65;
 
 pub(crate) struct Writer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     wic: IWICImagingFactory,
     pub font: Font,
+    fonts: Fonts,
     /// By font (none is the icon font), size and weight. To make one takes longer than to
     /// lay out a line with it.
-    formats: HashMap<(Option<Font>, u32, u16), IDWriteTextFormat>,
+    formats: HashMap<(Option<Font>, u32, u16), Format>,
     /// All digits equally wide.
     even: IDWriteTypography,
+    /// The same, and none closer to the next than to any other.
+    apart: IDWriteTypography,
     /// Every picture is drawn here: to make one takes longer than to write on it.
     paper: Option<Paper>,
 }
@@ -85,9 +96,21 @@ pub(crate) struct Laid {
     pub size: (u32, u32),
 }
 
+/// How a font is written in one size and weight, in pixels.
+#[derive(Clone)]
+struct Format {
+    format: IDWriteTextFormat,
+    /// How much each digit needs to be as wide as the widest, if they have to be told.
+    digits: Option<[f32; 10]>,
+    /// Room on both sides for what reaches out of its place.
+    side: f32,
+}
+
 struct Line {
     layout: IDWriteTextLayout,
+    /// With the room on both sides.
     width: f32,
+    side: f32,
     height: f32,
     baseline: f32,
 }
@@ -98,27 +121,49 @@ impl Writer {
         // SAFETY: Plain calls that make objects.
         unsafe {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let even = dwrite.CreateTypography()?;
-            even.AddFontFeature(DWRITE_FONT_FEATURE {
-                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                parameter: 1,
-            })?;
+            let (even, apart) = (dwrite.CreateTypography()?, dwrite.CreateTypography()?);
+            let digits = DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 };
+            even.AddFontFeature(digits)?;
+            apart.AddFontFeature(digits)?;
+            apart.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_KERNING, parameter: 0 })?;
             Ok(Self {
                 d2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+                fonts: Fonts::new(&dwrite),
                 dwrite,
                 wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?,
                 font: Font::default(),
                 formats: HashMap::new(),
                 even,
+                apart,
                 paper: None,
             })
         }
     }
 
+    /// Fonts came or went: all of them are looked at anew.
+    pub fn renew_fonts(&mut self) {
+        self.fonts.renew();
+        self.formats.clear();
+    }
+
+    /// Whether the font of the dock was not there and is now.
+    pub fn font_came(&self) -> bool {
+        self.fonts.came(&self.font)
+    }
+
+    /// Another number whenever a text may look different in the same font.
+    pub fn turn(&self) -> u32 {
+        self.fonts.turn
+    }
+
     /// `scale` is 1 at 96 dpi. For a block without a sign.
     pub fn lay(&mut self, block: &TextBlock, scale: f32) -> Result<Laid> {
         let widest = block.widest.map_or(4096.0, |w| w * scale);
-        let lines = block.lines.iter().map(|line| self.line(line, widest, scale)).collect::<Result<Vec<_>>>()?;
+        let lines = block
+            .lines
+            .iter()
+            .map(|line| self.line(line, block.font.as_ref(), widest, scale))
+            .collect::<Result<Vec<_>>>()?;
         let width = lines.iter().fold(1.0f32, |w, line| w.max(line.width)).ceil();
         let mut y = 0.0;
         let lines = lines.into_iter().zip(&block.lines).map(|(line, about)| {
@@ -128,7 +173,7 @@ impl Writer {
                 Align::Right => width - line.width,
             };
             // Letters stand on a whole pixel, or they would look soft.
-            let at = Vector2 { X: x.floor(), Y: (y + line.baseline).round() - line.baseline };
+            let at = Vector2 { X: (x + line.side).floor(), Y: (y + line.baseline).round() - line.baseline };
             y += line.height;
             (line, about.colour, at)
         });
@@ -151,7 +196,7 @@ impl Writer {
 
     /// How wide a line is at 96 dpi, spaces at its end included.
     pub fn width(&mut self, line: &TextLine, scale: f32) -> Result<f32> {
-        Ok(self.line(line, 1.0e5, scale)?.width / scale)
+        Ok(self.line(line, None, WIDEST, scale)?.width / scale)
     }
 
     /// Stands in for an icon: the first letter of `name` on a coloured tile that leaves as
@@ -169,13 +214,13 @@ impl Writer {
         let [r, g, b] = TILES[name.bytes().map(usize::from).sum::<usize>() % TILES.len()];
         let (full, edge) = (side as f32, side as f32 / 16.0);
         let about = TextLine { text, size: full * 0.5, weight: 600, colour: [1.0, 1.0, 1.0, 0.95], symbol: false };
-        let line = self.line(&about, full, 1.0)?;
+        let line = self.line(&about, None, full, 1.0)?;
         let mut pictures = self.pictures(&[(side, side)], |paper, _, _| {
             let rect = D2D_RECT_F { left: edge, top: edge, right: full - edge, bottom: full - edge };
             let tile = D2D1_ROUNDED_RECT { rect, radiusX: full * 0.2, radiusY: full * 0.2 };
             // SAFETY: Only live objects between the target's begin and end.
             unsafe { paper.target.FillRoundedRectangle(&tile, paper.dipped([r, g, b, 1.0])) };
-            let at = Vector2 { X: (full - line.width) / 2.0, Y: ((full - line.height) / 2.0).round() };
+            let at = Vector2 { X: (full - line.width) / 2.0 + line.side, Y: ((full - line.height) / 2.0).round() };
             paper.write(&line, at, about.colour);
         })?;
         pictures.pop().ok_or_else(Error::empty)
@@ -237,24 +282,32 @@ impl Writer {
         }
     }
 
-    fn format(&mut self, line: &TextLine, scale: f32) -> Result<IDWriteTextFormat> {
-        let (font, size) = ((!line.symbol).then_some(self.font), line.size * scale);
+    fn format(&mut self, line: &TextLine, font: Option<&Font>, scale: f32) -> Result<Format> {
+        let (font, size) = ((!line.symbol).then(|| font.unwrap_or(&self.font).clone()), line.size * scale);
         let key = (font, size.to_bits(), line.weight);
         if let Some(known) = self.formats.get(&key) {
             return Ok(known.clone());
         }
-        let family = HSTRING::from(font.map_or("Segoe Fluent Icons", |font| font.data()));
+        let signs = || Face { family: HSTRING::from("Segoe Fluent Icons"), from: None, fit: None };
+        let face = key.0.as_ref().map_or_else(signs, |font| self.fonts.face(font));
         let (weight, style) = (DWRITE_FONT_WEIGHT(line.weight.into()), DWRITE_FONT_STYLE_NORMAL);
-        let stretch = DWRITE_FONT_STRETCH_NORMAL;
+        let (stretch, own) = (DWRITE_FONT_STRETCH_NORMAL, size * face.fit.map_or(1.0, |fit| fit.size));
         // SAFETY: Valid arguments.
         let format = unsafe {
-            let format = self.dwrite.CreateTextFormat(&family, None, weight, style, stretch, size, w!("vi-VN"))?;
+            let from = face.from.as_ref();
+            let format = self.dwrite.CreateTextFormat(&face.family, from, weight, style, stretch, own, w!("vi-VN"))?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if let Some(fit) = face.fit {
+                let (tall, baseline) = (fit.tall * size, fit.baseline * size);
+                format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, tall, baseline)?;
+            }
             let dots = self.dwrite.CreateEllipsisTrimmingSign(&format)?;
             let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
             format.SetTrimming(&trimming, &dots)?;
             format
         };
+        let digits = if face.fit.is_some() { self.digits(&format)? } else { None };
+        let format = Format { format, digits, side: face.fit.map_or(0.0, |fit| (fit.side * size).ceil()) };
         if self.formats.len() >= FORMATS {
             self.formats.clear();
         }
@@ -262,24 +315,83 @@ impl Writer {
         Ok(format)
     }
 
-    fn line(&mut self, line: &TextLine, widest: f32, scale: f32) -> Result<Line> {
-        let format = self.format(line, scale)?;
+    /// How much each digit needs to be as wide as the widest. Many fonts have none that are.
+    fn digits(&self, format: &IDWriteTextFormat) -> Result<Option<[f32; 10]>> {
+        let text: Vec<u16> = "0123456789".encode_utf16().collect();
+        let (mut each, mut count) = ([DWRITE_CLUSTER_METRICS::default(); 10], 0);
+        // SAFETY: Valid arguments and outputs.
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(&text, format, 1.0e5, 4096.0)?;
+            layout.SetTypography(&self.apart, DWRITE_TEXT_RANGE { startPosition: 0, length: 10 })?;
+            // Digits that melt together are none that can be told apart.
+            layout.GetClusterMetrics(Some(&mut each), &mut count)?;
+        }
+        let most = each.iter().fold(0.0f32, |most, digit| most.max(digit.width));
+        let lacks = each.map(|digit| most - digit.width);
+        Ok((count == 10 && lacks.iter().any(|lack| *lack > 0.001)).then_some(lacks))
+    }
+
+    fn line(&mut self, line: &TextLine, font: Option<&Font>, widest: f32, scale: f32) -> Result<Line> {
+        self.fitted(line, font, widest, scale).or_else(|_| {
+            // Its file is damaged, or gone since. The dock goes on in the usual one.
+            self.fonts.give_up(font.unwrap_or(&self.font).clone());
+            self.formats.clear();
+            self.fitted(line, font, widest, scale)
+        })
+    }
+
+    /// A line that would end in dots in this font only becomes a little smaller instead.
+    fn fitted(&mut self, line: &TextLine, font: Option<&Font>, widest: f32, scale: f32) -> Result<Line> {
+        let usual = Font::default();
+        if widest < WIDEST && !line.symbol && *font.unwrap_or(&self.font) != usual {
+            let whole = self.lay_line(line, font, WIDEST, scale, 1.0)?;
+            if whole.width > widest && self.lay_line(line, Some(&usual), WIDEST, scale, 1.0)?.width <= widest {
+                // The room on both sides becomes smaller with it.
+                let side = (whole.side * widest / whole.width).ceil();
+                let by = (widest - 2.0 * side) / (whole.width - 2.0 * whole.side);
+                // A little less, as what it takes is rounded.
+                return self.lay_line(line, font, widest, scale, (by * 0.995).max(SMALLEST));
+            }
+        }
+        self.lay_line(line, font, widest, scale, 1.0)
+    }
+
+    /// `by`: how much smaller than usual.
+    fn lay_line(&mut self, line: &TextLine, font: Option<&Font>, widest: f32, scale: f32, by: f32) -> Result<Line> {
+        let Format { format, digits, side } = self.format(line, font, scale)?;
         let text: Vec<u16> = line.text.encode_utf16().collect();
+        // Pictures and the like come from another font.
+        let side = if line.text.contains(char::is_alphanumeric) { (side * by).ceil() } else { 0.0 };
+        let widest = (widest - 2.0 * side).max(1.0);
         // SAFETY: Valid arguments and outputs; a line of text has at least one line.
         unsafe {
             let layout = self.dwrite.CreateTextLayout(&text, &format, widest, 4096.0)?;
             if !line.symbol && line.text.contains(|c: char| c.is_ascii_digit()) {
                 // Else what counts would twitch, and the bar with it.
                 let all = DWRITE_TEXT_RANGE { startPosition: 0, length: text.len() as u32 };
-                layout.SetTypography(&self.even, all)?;
+                layout.SetTypography(if digits.is_some() { &self.apart } else { &self.even }, all)?;
+                if let Some(lacks) = digits {
+                    let layout: IDWriteTextLayout1 = layout.cast()?;
+                    for (n, unit) in text.iter().enumerate() {
+                        let Some(lack) = unit.checked_sub(48).and_then(|digit| lacks.get(usize::from(digit))) else {
+                            continue;
+                        };
+                        let one = DWRITE_TEXT_RANGE { startPosition: n as u32, length: 1 };
+                        layout.SetCharacterSpacing(by * lack / 2.0, by * lack / 2.0, 0.0, one)?;
+                    }
+                }
+            }
+            if by < 1.0 {
+                let all = DWRITE_TEXT_RANGE { startPosition: 0, length: text.len() as u32 };
+                layout.SetFontSize(format.GetFontSize() * by, all)?;
             }
             let mut about = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut about)?;
             let (mut first, mut count) = ([DWRITE_LINE_METRICS::default(); 4], 0);
             // A text of more lines than that is an error, but the first ones are there.
             let _ = layout.GetLineMetrics(Some(&mut first), &mut count);
-            let width = about.widthIncludingTrailingWhitespace.min(widest);
-            Ok(Line { layout, width, height: about.height, baseline: first[0].baseline })
+            let width = about.widthIncludingTrailingWhitespace.min(widest) + 2.0 * side;
+            Ok(Line { layout, width, side, height: about.height, baseline: first[0].baseline })
         }
     }
 }
@@ -301,13 +413,15 @@ impl Paper {
 
 #[cfg(test)]
 mod tests {
+    use dock_core::options::Usual;
+
     use super::*;
-    use crate::help::com;
+    use crate::{fonts::families, help::com};
 
     fn block(texts: &[&str], widest: Option<f32>) -> TextBlock {
         let line =
             |t: &&str| TextLine { text: t.to_string(), size: 13.0, weight: 600, colour: [1.0; 4], symbol: false };
-        TextBlock { lines: texts.iter().map(line).collect(), align: Align::Right, widest, sign: None }
+        TextBlock { lines: texts.iter().map(line).collect(), align: Align::Right, widest, ..Default::default() }
     }
 
     fn drawn(writer: &mut Writer, scale: f32, block: &TextBlock) -> Pixels {
@@ -329,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn every_font_is_there_and_can_write_vietnamese() {
+    fn every_usual_font_is_there_and_can_write_vietnamese() {
         com();
         let mut writer = Writer::new().unwrap();
         let mut fonts = None;
@@ -337,19 +451,23 @@ mod tests {
         unsafe { writer.dwrite.GetSystemFontCollection(&mut fonts, false).unwrap() };
         let fonts = fonts.unwrap();
         let mut seen = Vec::new();
-        for font in Font::ALL.iter().copied() {
+        for font in Usual::ALL.iter().map(|usual| Font::from(*usual)) {
             let (mut at, mut exists) = (0, false.into());
             // SAFETY: Valid outputs; the family is asked for only if it exists.
             unsafe {
-                fonts.FindFamilyName(&HSTRING::from(*font.data()), &mut at, &mut exists).unwrap();
+                fonts.FindFamilyName(&HSTRING::from(font.family()), &mut at, &mut exists).unwrap();
                 assert!(exists.as_bool(), "{font:?}");
-                let face = fonts.GetFontFamily(at).unwrap().GetFont(0).unwrap();
+                let family = fonts.GetFontFamily(at).unwrap();
+                let (weight, stretch) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
+                let face = family.GetFirstMatchingFont(weight, stretch, DWRITE_FONT_STYLE_NORMAL).unwrap();
+                let mut all = true;
                 for letter in "ăâđêôơưĂÂĐÊÔƠƯạảãàáặẳẵằắậẩẫầấẹẻẽèéệểễềếịỉĩìíọỏõòóộổỗồốợởỡờớụủũùúựửữừứỵỷỹỳý".chars()
                 {
-                    assert!(face.HasCharacter(letter as u32).unwrap().as_bool(), "{font:?} has no {letter}");
+                    all &= face.HasCharacter(letter as u32).unwrap().as_bool();
                 }
+                assert!(all, "{font:?}");
             }
-            writer.font = font;
+            writer.font = font.clone();
             let picture = drawn(&mut writer, 1.0, &block(&["Tiếng Việt"], None));
             assert!(!seen.contains(&picture), "{font:?} looks like another one");
             seen.push(picture);
@@ -369,11 +487,112 @@ mod tests {
     fn all_times_are_equally_wide() {
         com();
         let mut writer = Writer::new().unwrap();
-        for font in Font::ALL.iter().copied() {
-            writer.font = font;
+        for font in families().unwrap().into_iter().map(|family| family.font) {
+            writer.font = font.clone();
             let mut width = |text| writer.width(&block(&[text], None).lines[0], 1.0).unwrap();
             let (thin, fat) = (width("11:11:11"), width("08:48:06"));
             assert!((thin - fat).abs() < 0.01, "{font:?}: {thin} {fat}");
+        }
+    }
+
+    /// Else its picture would cut letters off, or push the lines around it away.
+    #[test]
+    fn every_font_stays_in_the_place_of_the_usual_one() {
+        com();
+        let mut writer = Writer::new().unwrap();
+        let (mut wrong, all) = (Vec::new(), families().unwrap());
+        for text in ["fjgQyÇ", "ẾỖẤỰ gạch", "Jfy|", "Thứ Hai, 28/12", "12:48"] {
+            for (weight, scale) in [(400, 1.0), (600, 1.25), (700, 2.0)] {
+                let mut block = block(&[text], None);
+                block.lines[0].weight = weight;
+                writer.font = Font::default();
+                let usual = writer.lay(&block, scale).unwrap().size.1;
+                for font in all.iter().map(|family| &family.font).filter(|font| font.usual().is_none()) {
+                    writer.font = font.clone();
+                    let laid = writer.lay(&block, scale).unwrap();
+                    if laid.size.1 != usual {
+                        wrong.push(format!("{font:?} \"{text}\" {weight}: {} tall, not {usual}", laid.size.1));
+                    }
+                    // SAFETY: A live object.
+                    let over = unsafe { laid.lines[0].0.layout.GetOverhangMetrics() }.unwrap();
+                    // SAFETY: A live object.
+                    let (wide, tall) =
+                        unsafe { (laid.lines[0].0.layout.GetMaxWidth(), laid.lines[0].0.layout.GetMaxHeight()) };
+                    let at = laid.lines[0].2;
+                    let ink = [
+                        at.X - over.left,
+                        at.Y - over.top,
+                        at.X + wide + over.right - laid.size.0 as f32,
+                        at.Y + tall + over.bottom - laid.size.1 as f32,
+                    ];
+                    // Less than half a pixel is only the soft rim of a letter.
+                    if ink[0] < -0.6 || ink[1] < -0.6 || ink[2] > 0.6 || ink[3] > 0.6 {
+                        wrong.push(format!("{font:?} \"{text}\" {weight} at {scale}: {ink:.1?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    fn comic_sans() -> Font {
+        Font::new("Comic Sans MS").unwrap()
+    }
+
+    #[test]
+    fn a_font_that_cannot_be_written_gives_way_to_the_usual_one() {
+        com();
+        let mut writer = Writer::new().unwrap();
+        let about = block(&["Tiếng Việt 12"], None);
+        let usual = drawn(&mut writer, 1.0, &about);
+        writer.font = comic_sans();
+        let comic = drawn(&mut writer, 1.0, &about);
+        assert_ne!(comic, usual);
+        writer.fonts.give_up(comic_sans());
+        writer.formats.clear();
+        assert_eq!(drawn(&mut writer, 1.0, &about), usual);
+        // It is looked for again once Windows has other fonts.
+        let turn = writer.turn();
+        writer.renew_fonts();
+        assert_eq!(drawn(&mut writer, 1.0, &about), comic);
+        assert_ne!(writer.turn(), turn);
+    }
+
+    #[test]
+    fn a_font_that_is_not_there_is_waited_for() {
+        com();
+        let mut writer = Writer::new().unwrap();
+        let about = block(&["Tiếng Việt 12"], None);
+        let usual = drawn(&mut writer, 1.0, &about);
+        writer.font = Font::new("No Such Font").unwrap();
+        assert_eq!(drawn(&mut writer, 1.0, &about), usual);
+        assert!(writer.fonts.lost.contains(&writer.font) && !writer.font_came());
+        // As if it had not been there at the start.
+        writer.font = comic_sans();
+        assert!(!writer.font_came());
+        writer.fonts.lost.insert(comic_sans());
+        assert!(writer.font_came());
+        writer.renew_fonts();
+        assert!(!writer.font_came());
+    }
+
+    /// Else changing the font would cut words off.
+    #[test]
+    fn a_line_that_fits_in_the_usual_font_fits_in_every_other() {
+        com();
+        let mut writer = Writer::new().unwrap();
+        for text in ["Chụp màn hình", "888 GB trống", "RAM", "20:29"] {
+            let about = block(&[text], None);
+            writer.font = Font::default();
+            let room = writer.width(&about.lines[0], 1.0).unwrap().ceil();
+            for font in families().unwrap().into_iter().map(|family| family.font) {
+                writer.font = font.clone();
+                let line = writer.line(&about.lines[0], None, room, 1.0).unwrap();
+                let (mut lines, mut count) = ([DWRITE_LINE_METRICS::default()], 0);
+                // SAFETY: Valid outputs.
+                unsafe { line.layout.GetLineMetrics(Some(&mut lines), &mut count).unwrap() };
+                assert!(!lines[0].isTrimmed.as_bool() && line.width <= room, "{font:?} \"{text}\"");
+            }
         }
     }
 

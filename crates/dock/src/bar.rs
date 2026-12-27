@@ -51,6 +51,7 @@ use windows::{
 };
 
 use crate::{
+    badges::Badges,
     content::Content,
     grip::{Button, Grip, LetGo, Press},
     news::{News, tell},
@@ -241,7 +242,7 @@ impl Bar {
         let device = Device::for_monitor(monitor)?;
         let glass = Glass::new(&device, windows.0, layout.view.t - layout.window.t, size(layout.view))?;
         let mut sprites = Sprites::new(&device)?;
-        sprites.set_font(content.config.options.font);
+        sprites.set_font(&content.config.options.font);
         content.forget_pictures();
         let width = content.arrange(&mut sprites, size(layout.monitor), layout.scale)?;
         let layout = layout.fitted(width);
@@ -411,10 +412,24 @@ impl Bar {
         }
     }
 
+    /// Whether the font of the dock was not there and is now.
+    pub fn font_came(&self) -> bool {
+        self.sprites.font_came()
+    }
+
+    /// Fonts came or went: everything is written anew.
+    pub fn renew_fonts(&mut self, content: &mut Content) -> Result<()> {
+        self.sprites.renew_fonts();
+        content.badges = Badges::default();
+        self.restyle(content)
+    }
+
     /// The user changed the look or the ways of the dock.
     pub fn restyle(&mut self, content: &mut Content) -> Result<()> {
         let options = &content.config.options;
-        self.sprites.set_font(options.font);
+        if self.sprites.set_font(&options.font) {
+            content.badges = Badges::default();
+        }
         let layout = Layout::new(self.monitor, self.replace, options)?.fitted(self.width);
         let frosted = (options[Slider::Frost], layout.scale);
         if frosted != replace(&mut self.frosted, frosted) {

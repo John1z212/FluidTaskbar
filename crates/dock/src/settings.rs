@@ -8,20 +8,21 @@ use dock_core::{
     find::{plain, rank},
     flight::Style,
     mix::{Colour, FULL, Mix},
-    options::{Accent, Behind, Font, Marks, Options, Paint, Preset, Skin, Slider, Tint, Toggle},
+    options::{Accent, Behind, Font, Marks, Options, Paint, Preset, Skin, Slider, Tint, Toggle, Usual},
     says,
     speech::{Speech, say, speak, told},
     stain::stain,
     widgets::{Detail, Place, Widget},
     zones::{Block, Way},
 };
-use dock_render::Align;
-use dock_system::{actions::open, autostart::Autostart, home::data_dir, log};
+use dock_render::{Align, Family, families};
+use dock_system::{actions::open, autostart::Autostart, com::aside, home::data_dir, log};
 
 use crate::{
     content::Content,
     page::{DEEP, Does, Face, GROOVE, Grip, INK, Page, SOFT, Slide, Then, Width, block, symbol, text},
     panels::Panel,
+    sources::later,
     text_field::TextField,
 };
 
@@ -101,8 +102,12 @@ pub struct Settings {
     pub tab: Tab,
     /// The widgets that are shown.
     pub group: usize,
-    /// The widget that is looked for.
+    /// The widget or the font that is looked for.
     pub field: TextField,
+    /// Whether every font of this computer is listed.
+    pub lists: bool,
+    /// Those fonts, and what each does not have. `None` until they were read.
+    fonts: Option<Vec<(Font, Lacks)>>,
     /// A slider that is held, and where it is if that counts only once it is let go of.
     held: Option<(Slider, Option<f32>)>,
     /// Whether it asks if everything is to be reset.
@@ -115,6 +120,16 @@ pub struct Settings {
     pub starts: Option<bool>,
     /// What can be moved to another place on the dock.
     chosen: Option<Block>,
+}
+
+/// What a font does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lacks {
+    Nothing,
+    /// Some letters of Vietnamese. Those come from another font.
+    Accents,
+    /// It was chosen, and is not on this computer now.
+    Everything,
 }
 
 /// What of the dock has a colour that can be mixed.
@@ -173,9 +188,9 @@ impl Content {
         Then::Stay
     }
 
-    /// Whether the user can look for a widget there.
-    pub fn finds_widget(&self) -> bool {
-        self.panels.open == Some(Panel::Settings) && self.settings.tab == Tab::Widgets
+    /// Whether the user can look for a widget or a font there.
+    pub fn finds_in_settings(&self) -> bool {
+        self.panels.open == Some(Panel::Settings) && (self.settings.tab == Tab::Widgets || self.settings.lists)
     }
 
     /// Opens the settings where this widget is.
@@ -184,11 +199,50 @@ impl Content {
         self.go_to(Tab::Widgets, GROUPS.iter().position(|(_, all)| all.contains(&widget)).unwrap_or_default())
     }
 
+    /// Lists every font, or goes back to where that was asked for.
+    pub fn list_fonts(&mut self, on: bool) -> Then {
+        self.go_to(Tab::Icons, self.settings.group);
+        self.settings.lists = on;
+        if on {
+            self.panels.wake_caret();
+            self.read_fonts();
+        }
+        Then::Stay
+    }
+
+    fn read_fonts(&self) {
+        if !cfg!(test) {
+            aside("fonts", || {
+                let all = families().inspect_err(|e| log!("dock: the fonts cannot be read: {e}")).unwrap_or_default();
+                later(move |content| content.take_fonts(all));
+            });
+        }
+    }
+
+    /// Fonts were installed or removed.
+    pub fn fonts_changed(&self) {
+        if self.settings.lists {
+            self.read_fonts();
+        }
+    }
+
+    /// Takes over the fonts of this computer. The one in use stands there even if it is gone.
+    pub fn take_fonts(&mut self, all: Vec<Family>) {
+        let lacks = |viet| if viet { Lacks::Nothing } else { Lacks::Accents };
+        let mut list: Vec<_> = all.into_iter().map(|family| (family.font, lacks(family.viet))).collect();
+        let now = &self.config.options.font;
+        if !list.is_empty() && !list.iter().any(|(font, _)| font.is(now)) {
+            list.insert(0, (now.clone(), Lacks::Everything));
+        }
+        self.settings.fonts = Some(list);
+        self.panels.typed |= self.settings.lists;
+    }
+
     /// Goes to another page. That of the widgets stays at the same group.
     pub fn go_to(&mut self, tab: Tab, group: usize) -> Then {
         let starts = self.settings.starts;
         self.settings = Settings { tab, group, starts, ..Settings::default() };
-        if self.finds_widget() {
+        if self.finds_in_settings() {
             self.panels.wake_caret()
         } else {
             self.panels.stop_waiting()
@@ -249,6 +303,7 @@ impl Content {
         match self.settings.tab {
             Tab::Look => sheet.look(),
             Tab::Dock => sheet.dock(),
+            Tab::Icons if self.settings.lists => sheet.fonts(),
             Tab::Icons => sheet.icons(),
             Tab::Widgets => sheet.widgets(),
             Tab::Motion => sheet.motion(),
@@ -306,6 +361,8 @@ impl Sheet<'_, '_> {
             let (b, here) = (t + 36.0, tab == self.content.settings.tab);
             if here {
                 self.put("tab here", [l, t, r, b], block(9.0, self.accent(0.24)));
+            }
+            if here && !self.content.settings.lists {
                 let title = text(name, 19.0, 600, INK, 150.0, Align::Left);
                 self.put(("title", tab), [L, PAD, L + 120.0, HEAD - 6.0], title);
             }
@@ -314,14 +371,21 @@ impl Sheet<'_, '_> {
             let name = text(name, 13.0, if here { 600 } else { 400 }, INK, r - l - 42.0, Align::Left);
             self.put(("tab name", tab), [l + 38.0, t, r - 4.0, b], name);
         }
-        if self.content.settings.tab == Tab::Widgets {
+        let lists = self.content.settings.lists;
+        if lists {
+            self.area("back", [L - 8.0, PAD + 5.0, L + 24.0, PAD + 37.0], Rc::new(|content| content.list_fonts(false)));
+            self.put("back sign", [L - 8.0, PAD, L + 24.0, HEAD - 6.0], symbol('\u{E72B}', 13.0, INK));
+            let title = text(say("Phông chữ", "Font"), 19.0, 600, INK, 150.0, Align::Left);
+            self.put("fonts", [L + 32.0, PAD, L + 182.0, HEAD - 6.0], title);
+        }
+        if lists || self.content.settings.tab == Tab::Widgets {
             let at = [R - 270.0, PAD + 5.0, WIDE - PAD - 48.0, PAD + 39.0];
             let caret = self.content.caret();
             self.content.settings.field.put(
                 &mut self.page,
                 at,
                 '\u{E721}',
-                say("Tìm tiện ích", "Find a widget"),
+                if lists { say("Tìm font", "Find a font") } else { say("Tìm tiện ích", "Find a widget") },
                 caret,
                 self.width,
             );
@@ -382,22 +446,81 @@ impl Sheet<'_, '_> {
     }
 
     fn icons(&mut self) {
-        let Options { marks, font, .. } = self.content.config.options;
+        let Options { marks, font, .. } = &self.content.config.options;
         self.slider(Slider::Icon);
         self.slider(Slider::Room);
         self.y += REST;
         self.pick(
             say("Dấu app đang mở", "Mark for open apps"),
-            one_of(Marks::ALL, Marks::name, marks, |c, marks| c.options.marks = marks),
+            one_of(Marks::ALL, Marks::name, *marks, |c, marks| c.options.marks = marks),
         );
         self.y += REST;
-        self.pick(say("Phông chữ", "Font"), one_of(Font::ALL, Font::name, font, |c, font| c.options.font = font));
+        let usual = font.usual();
+        let way = |&one: &Usual| (one.name(), usual == Some(one), set(move |c| c.options.font = one.into()));
+        let mut fonts: Vec<Choice> = Usual::ALL.iter().map(way).collect();
+        let all: Does = Rc::new(|content| content.list_fonts(true));
+        if usual.is_none() {
+            fonts.push((font.family(), true, all.clone()));
+        }
+        fonts.push((say("Tất cả font", "All fonts"), false, all));
+        self.pick(say("Phông chữ", "Font"), fonts);
         self.y += REST;
         self.toggle(Toggle::Names);
         self.toggle(Toggle::Titles);
         self.toggle(Toggle::Desktops);
         self.toggle(Toggle::Badges);
         self.toggle(Toggle::Calls);
+    }
+
+    /// Every font of this computer in two columns, each written in itself.
+    fn fonts(&mut self) {
+        const TALL: f32 = 32.0;
+        const GAP: f32 = 8.0;
+        let Settings { fonts, field, .. } = &self.content.settings;
+        // They are there in a moment.
+        let Some(fonts) = fonts else { return };
+        let (query, now) = (plain(field.text()), &self.content.config.options.font);
+        let query = query.trim();
+        let fits = |(font, lacks): &(Font, Lacks)| {
+            let rank = if query.is_empty() { Some(0) } else { rank(query, &plain(font.family())) };
+            Some((rank?, font.clone(), *lacks))
+        };
+        let mut found: Vec<_> = fonts.iter().filter_map(fits).collect();
+        found.sort_by_key(|(rank, ..)| *rank);
+        if fonts.is_empty() {
+            self.note(say("Windows không cho biết có font nào.", "Windows does not say which fonts there are."));
+        } else if found.is_empty() {
+            self.note(say("Không có font nào như vậy.", "No font with that name."));
+        }
+        let (wide, rows) = ((R - L + 20.0 - GAP) / 2.0, found.len().div_ceil(2));
+        for (n, (_, font, lacks)) in found.into_iter().enumerate() {
+            let (l, t) = (L - 10.0 + (n % 2) as f32 * (wide + GAP), self.y + (n / 2) as f32 * TALL);
+            let (r, b, name) = (l + wide, t + TALL, font.family().to_string());
+            let rect = [l, t + 1.0, r, b - 1.0];
+            if font.is(now) {
+                self.put("font here", rect, block(9.0, self.accent(0.30)));
+            }
+            let says = match lacks {
+                Lacks::Nothing => "",
+                Lacks::Accents => say("thiếu dấu", "no Vietnamese"),
+                Lacks::Everything => say("chưa cài", "not installed"),
+            };
+            let room = if says.is_empty() { 0.0 } else { (self.width)(says, 11.5, 400).ceil() + 8.0 };
+            // The ends of long names are what tells them apart.
+            let own = wide - 20.0 - room;
+            let size = (14.0 * own / (self.width)(&name, 14.0, 400).ceil()).clamp(10.0, 14.0);
+            let mut face = text(&*name, size, 400, INK, own, Align::Left);
+            if let Face::Text(block) = &mut face {
+                block.font = Some(font.clone());
+            }
+            self.area(("font", &name), rect, set(move |config| config.options.font = font.clone()));
+            self.put(("font name", &name), [l + 10.0, t, r - 10.0 - room, b], face);
+            if !says.is_empty() {
+                let face = text(says, 11.5, 400, SOFT, room, Align::Right);
+                self.put(("font lacks", &name), [r - 10.0 - room, t, r - 10.0, b], face);
+            }
+        }
+        self.y += rows as f32 * TALL;
     }
 
     fn widgets(&mut self) {
@@ -786,7 +909,7 @@ impl Sheet<'_, '_> {
         let (mut l, mut t) = (M, self.y + (ROW - PILL) / 2.0);
         for (words, on, does) in choices {
             // The bolder of its two looks, so that nothing moves aside.
-            let wide = (self.width)(words, 12.5, 600).ceil() + 20.0;
+            let wide = ((self.width)(words, 12.5, 600).ceil() + 20.0).min(R + 8.0 - M);
             if l + wide > R + 8.0 && l > M {
                 (l, t) = (M, t + PILL + GAP);
             }

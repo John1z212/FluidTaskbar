@@ -9,7 +9,7 @@ use std::{
 
 use dock_core::{
     WindowId,
-    air::{Air, Do},
+    air::{Air, Do, Seen},
     flight::{Flight, Style},
     geometry::Rect,
 };
@@ -21,7 +21,7 @@ use dock_system::{
     log,
     thumbnails::{Picture, Place, Thumbnails},
     window_list::{returns_to, seen_at, state_of},
-    window_picture,
+    window_picture::{self, Return},
 };
 use windows::{
     Win32::{
@@ -132,6 +132,8 @@ struct Seat {
     home: Rect,
     icon: Rect,
     way: Option<(Flight, FlightPicture)>,
+    /// While it comes back: whether it has drawn itself.
+    back: Option<Return>,
 }
 
 #[derive(Default)]
@@ -249,7 +251,14 @@ impl Flights {
         let now = Instant::now();
         let interval = self.last.replace(now).map(|last| now - last);
         let dt = interval.unwrap_or(ground.beat).as_secs_f32().min(LONGEST);
-        let all = self.air.step(dt, state_of);
+        let seats = &self.seats;
+        let blank =
+            |window| seats.get(&window).and_then(|seat| seat.back.as_ref()).is_some_and(|back| !back.is_drawn());
+        let seen = |window| match state_of(window) {
+            Seen::Open if blank(window) => Seen::Blank,
+            seen => seen,
+        };
+        let all = self.air.step(dt, seen);
         self.perform(ground, all);
         let (mut gpu_ms, mut over) = (None, Vec::new());
         for (window, seat) in &mut self.seats {
@@ -335,13 +344,19 @@ impl Flights {
                     minimize(window);
                 }
                 Do::Turn(window) => {
-                    if let Some((flight, _)) = self.seats.get_mut(&window).and_then(|seat| seat.way.as_mut()) {
+                    if let Some(seat) = self.seats.get_mut(&window)
+                        && let Some((flight, _)) = &mut seat.way
+                    {
                         flight.turn();
+                        seat.back = flight.is_opening().then(|| Return::of(window));
                     }
                 }
                 Do::Show(window) => {
                     animate(window, false);
                     switch_to(window);
+                    if let Some(seat) = self.seats.get_mut(&window) {
+                        seat.back.get_or_insert_with(|| Return::of(window)).begin();
+                    }
                 }
                 Do::Arrive(window) => self.arrived.push(window),
                 Do::Drop(window) => {
@@ -387,6 +402,7 @@ impl Flights {
         // It is on the screen after the next beat.
         let begun = seat.stage.show(painter, &flight, &picture, (ground.scale, 1.0)).is_ok();
         seat.way = Some((flight, picture));
+        seat.back = opening.then(|| Return::of(window));
         begun
     }
 
@@ -407,7 +423,7 @@ impl Flights {
             };
             let made = pane(place, ground.under).and_then(|pane| {
                 let (lent, stage) = (Thumbnails::new(pane.0), FlightStage::new(ground.device, pane.0, place)?);
-                Ok(Seat { lent, cover: None, stage, pane, place, home, icon, way: None })
+                Ok(Seat { lent, cover: None, stage, pane, place, home, icon, way: None, back: None })
             });
             let seat = made.inspect_err(|e| log!("dock: no room for an effect: {e}")).ok()?;
             self.seats.insert(window, seat);

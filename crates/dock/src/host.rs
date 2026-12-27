@@ -84,6 +84,8 @@ const WM_APPS: u32 = WM_APP + 2;
 /// Which apps there are is read this long after the start and after a change: many come at once.
 const APPS_FIRST: Duration = Duration::from_millis(1500);
 const APPS: Duration = Duration::from_secs(3);
+/// Windows tells of each font by itself, and many come together.
+const FONTS: Duration = Duration::from_secs(1);
 /// How long the taskbar of Windows is shown for a look.
 const PEEK: Duration = Duration::from_secs(10);
 /// How often the taskbar and the guard are looked at.
@@ -569,6 +571,7 @@ impl Host {
                 self.todo.page |= matches!(self.content.panels.open, Some(Panel::Notes | Panel::Banner));
             }
             News::Apps => self.dues.set(Due::Apps, Some(now + APPS)),
+            News::Fonts => self.dues.set(Due::Fonts, Some(now + FONTS)),
             News::Failed(app) => {
                 self.content.failed(&app);
                 self.todo.marks = true;
@@ -784,6 +787,13 @@ impl Host {
         if self.dues.take(Due::Apps, now) {
             self.content.read_start();
         }
+        if self.dues.take(Due::Fonts, now) {
+            if let Some(bar) = &mut self.bar {
+                bar.renew_fonts(&mut self.content)?;
+            }
+            self.content.fonts_changed();
+            (self.todo.arrange, self.todo.page, self.todo.widgets) = (true, true, true);
+        }
         if self.dues.take(Due::Walk, now) {
             self.walk(None, now);
         }
@@ -796,6 +806,9 @@ impl Host {
             self.todo.widgets = true;
             if minute != self.content.now.minute {
                 self.content.shelf.minute();
+                if self.bar.as_ref().is_some_and(Bar::font_came) {
+                    self.dues.set(Due::Fonts, Some(now));
+                }
             }
             // How long ago something came changes with the clock, and how long it still takes.
             let counts = matches!(self.content.panels.open, Some(Panel::Notes | Panel::Widget(Widget::Claude)));
@@ -1111,6 +1124,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             News::ScreenOff(setting.Data[0] == 0)
         }
+        WM_FONTCHANGE => News::Fonts,
         WM_CLIPBOARDUPDATE => {
             later(|content| content.shelf.read_clip());
             return LRESULT(0);

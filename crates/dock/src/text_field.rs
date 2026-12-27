@@ -161,7 +161,14 @@ impl TextField {
             let mark = [l - 1.0, middle - 11.0, end + 1.0, middle + 11.0];
             page.put("marked", mark, block(3.0, [r, g, b, 0.32]));
         } else if on {
-            let x = l + width(&self.seen(&self.text[..self.caret]), size, weight).min(most);
+            let before = self.seen(&self.text[..self.caret]);
+            let mut wide = width(&before, size, weight);
+            if !before.is_empty() {
+                // Letters that reach far aside have room on both sides, and the caret stands
+                // before the one on the right.
+                wide -= (width("0", size, weight) - width("00", size, weight) / 2.0).max(0.0);
+            }
+            let x = l + wide.min(most);
             let line = page.put("caret", [x, middle - 9.0, x + 1.5, middle + 9.0], block(0.75, colour));
             // It jumps with the letters instead of flying after them.
             line.jumps = true;

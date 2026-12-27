@@ -79,7 +79,7 @@ Put them on the dock, keep them in the drawer, or switch them off.
 |---|---|
 | Look | Five glass looks or one of your own; blur, darkness, bending, bright edge, shadow, corners; glass and accent color; color on the whole dock, or from the cover that is playing |
 | Dock | Size, gap at the bottom, full width; whether it hides, keeps its space, or lies above your windows |
-| Icons and text | Icon size and spacing, five fonts, marks of open apps, names, badges, previews |
+| Icons and text | Icon size and spacing, any font of the computer, marks of open apps, names, badges, previews |
 | Widgets | Each of the 39 on the dock, in the drawer, or off; drag to sort them into left, middle and right |
 | Motion | Four hover effects, four minimize effects, speed, bounce, less motion |
 | System | Start with Windows, language (English or Vietnamese), what the Windows key opens, search with Everything |

@@ -56,6 +56,8 @@ pub enum News {
     ScreenOff(bool),
     /// The computer was plugged in or unplugged.
     Power,
+    /// Fonts were installed or removed.
+    Fonts,
     /// The clock was set, or stood still.
     Time,
     /// The monitors or the space on them changed.
@@ -124,6 +126,8 @@ pub enum Due {
     Panel,
     /// Read which apps there are.
     Apps,
+    /// Write everything anew, as there are other fonts.
+    Fonts,
     /// Read what the widgets show, or let a clock on them go on.
     Beat,
     /// A banner has been there long enough.

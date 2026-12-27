@@ -1,6 +1,9 @@
 //! What can be set about the look and the ways of the dock, how far, and how it is kept.
 
-use std::ops::{Index, IndexMut};
+use std::{
+    ops::{Index, IndexMut},
+    sync::Arc,
+};
 
 use serde_json::{Value, json};
 
@@ -35,13 +38,65 @@ choices! {
 }
 
 choices! {
-    /// Each with what Windows calls it, and with every letter of Vietnamese.
-    Font: &'static str {
+    /// The fonts that are offered first, each with what Windows calls it. They come with Windows,
+    /// have every letter of Vietnamese, and the places on the dock were made for them.
+    Usual: &'static str {
         Variable "variable" "Segoe Variable" "Segoe Variable" "Segoe UI Variable Text",
         Segoe "segoe" "Segoe" "Segoe" "Segoe UI",
         Calibri "calibri" "Calibri" "Calibri" "Calibri",
         Sitka "sitka" "Sitka" "Sitka" "Sitka Text",
         Cascadia "cascadia" "Cascadia" "Cascadia" "Cascadia Code",
+    }
+}
+
+/// No family of fonts has a longer name.
+const LONGEST: usize = 128;
+
+/// What the dock is written in: any family of fonts, by what Windows calls it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Font(Arc<str>);
+
+impl Font {
+    /// `None` if no family can be called so.
+    pub fn new(family: &str) -> Option<Self> {
+        let family = family.trim();
+        let fine = !family.is_empty() && family.chars().count() <= LONGEST && !family.contains(char::is_control);
+        fine.then(|| Self(family.into()))
+    }
+
+    pub fn family(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether it is this one: Windows does not tell large letters from small ones here.
+    pub fn is(&self, other: &Self) -> bool {
+        self.0.to_lowercase() == other.0.to_lowercase()
+    }
+
+    /// Which of the usual ones it is.
+    pub fn usual(&self) -> Option<Usual> {
+        Usual::ALL.iter().copied().find(|usual| self.is(&Self::from(*usual)))
+    }
+
+    /// The usual ones go by the short names they always had in the file.
+    fn read(value: &Value) -> Option<Self> {
+        Usual::read(value).map(Self::from).or_else(|| Self::new(value.as_str()?))
+    }
+
+    fn key(&self) -> &str {
+        self.usual().map_or(&*self.0, |usual| usual.key())
+    }
+}
+
+impl From<Usual> for Font {
+    fn from(usual: Usual) -> Self {
+        Self((*usual.data()).into())
+    }
+}
+
+impl Default for Font {
+    fn default() -> Self {
+        Usual::default().into()
     }
 }
 
@@ -465,9 +520,30 @@ mod tests {
             assert!(options.set(slider, slider.at(0.1 + 0.06 * i as f32)), "{slider:?}");
         }
         Toggle::ALL.iter().copied().for_each(|toggle| options[toggle] ^= true);
-        (options.font, options.marks, options.behind) = (Font::Cascadia, Marks::Dot, Behind::Saving);
+        (options.font, options.marks, options.behind) = (Usual::Cascadia.into(), Marks::Dot, Behind::Saving);
         (options.skin.tint, options.skin.accent) = (Paint::Known(Tint::Wine), Paint::Own(Colour([1, 700, 1023])));
         assert_eq!(read(&written(&options, "{}")), (options, false));
+    }
+
+    #[test]
+    fn any_font_is_kept_by_its_name_and_the_usual_ones_by_their_short_ones() {
+        let kept = |text: &str| read(&format!(r#"{{"options":{{"font":{text},"size":1.2}}}}"#));
+        let family = |text: &str| kept(text).0.font.family().to_string();
+        assert_eq!((family("\"sitka\""), family("\" Comic Sans MS \"")), ("Sitka Text".into(), "Comic Sans MS".into()));
+        for (family, key) in
+            [("Comic Sans MS", "Comic Sans MS"), ("segoe ui", "segoe"), ("ＭＳ ゴシック", "ＭＳ ゴシック")]
+        {
+            let options = Options { font: Font::new(family).unwrap(), ..Options::default() };
+            let text = written(&options, "{}");
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["options"]["font"], json!(key));
+            assert!(read(&text).0.font.is(&options.font));
+        }
+        // What cannot be a name takes only itself down.
+        let long = format!("\"{}\"", "x".repeat(LONGEST + 1));
+        for bad in ["\"\"", "\"  \"", "\"a\\nb\"", "7", "null", "[\"Arial\"]", &long] {
+            let (options, broken) = kept(bad);
+            assert_eq!((options.font, options.skin == Skin::default(), broken), (Font::default(), true, true), "{bad}");
+        }
     }
 
     #[test]
