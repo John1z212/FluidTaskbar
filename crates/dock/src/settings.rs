@@ -600,6 +600,7 @@ impl Sheet<'_, '_> {
             say("Phím Windows mở", "Windows key opens"),
             one_of(WinKeyFor::ALL, WinKeyFor::name, config.win_key, |c, w| c.win_key = w),
         );
+        self.toggle(Toggle::Banners);
         self.toggle(Toggle::Everything);
         self.y += REST;
         if state.asks {

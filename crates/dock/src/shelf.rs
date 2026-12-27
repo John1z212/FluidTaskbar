@@ -31,7 +31,8 @@ use dock_render::{Quad, SpriteKey, Sprites, TextLine};
 use dock_system::{
     actions::{open, press_windows},
     clipboard::set_clipboard_text,
-    home::data_dir,
+    com::aside,
+    home::{data_dir, keep_spare},
     language::Language,
     log,
     music::{Cover, Wish},
@@ -209,6 +210,7 @@ impl Shelf {
         if let Some(Err(e)) = file.map(|file| file::replace(&file, &self.clocks.write())) {
             log!("dock: the clocks could not be saved: {e}");
         }
+        keep_spare_too();
     }
 
     fn save_usage(&mut self) {
@@ -243,6 +245,12 @@ pub fn at_once(widget: Widget, content: &mut Content) -> Option<Then> {
         _ => return None,
     }
     Some(Then::Stay)
+}
+
+fn keep_spare_too() {
+    if !cfg!(test) {
+        aside("spare", keep_spare);
+    }
 }
 
 fn turn_off(what: Power) {
@@ -334,6 +342,7 @@ impl Content {
         if let Some(Err(e)) = file.map(|file| self.shelf.known.things.save(&file)) {
             log!("dock: the desk could not be saved: {e}");
         }
+        keep_spare_too();
     }
 
     /// Something is done in a panel at this moment.

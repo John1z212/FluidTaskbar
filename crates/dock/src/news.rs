@@ -184,11 +184,14 @@ mod tests {
     fn news_stays_in_order_whoever_tells_it() {
         std::thread::spawn(|| tell(News::Locked(true))).join().unwrap();
         tell(News::Locked(false));
-        let mut all = Vec::new();
-        take(&mut all);
-        assert!(matches!(all[..], [News::Locked(true), News::Locked(false)]));
-        all.clear();
-        take(&mut all);
-        assert!(all.is_empty());
+        // Other tests run at the same time, and what they start tells things, too.
+        let ours = || {
+            let mut all = Vec::new();
+            take(&mut all);
+            all.retain(|news| matches!(news, News::Locked(_)));
+            all
+        };
+        assert!(matches!(ours()[..], [News::Locked(true), News::Locked(false)]));
+        assert!(ours().is_empty());
     }
 }

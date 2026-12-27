@@ -1,5 +1,7 @@
 //! The notifications that are on the screen now, as Windows describes the parts of them.
 
+use std::time::{Duration, Instant};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Text,
@@ -56,13 +58,18 @@ pub enum Press {
     Away,
 }
 
-/// What an app says in a window of its own that looks like a notification. `None` without any
-/// text, or for a call: that one is for the app itself.
-pub fn own(parts: &[Part], exe: &str, app: &str) -> Option<Toast> {
+/// Whether an app tells of a call: that one is for the app itself.
+pub fn is_call(parts: &[Part]) -> bool {
     const CALLS: [&str; 9] =
         ["nghe", "từ chối", "chấp nhận", "answer", "decline", "accept", "reject", "cuộc gọi đến", "incoming call"];
     let says = |part: &Part| part.name.trim().to_lowercase();
-    if parts.iter().any(|part| CALLS.iter().any(|word| says(part).starts_with(word)) && part.kind != Kind::Text) {
+    parts.iter().any(|part| CALLS.iter().any(|word| says(part).starts_with(word)) && part.kind != Kind::Text)
+}
+
+/// What an app says in a window of its own that looks like a notification. `None` without any
+/// text, or for a call.
+pub fn own(parts: &[Part], exe: &str, app: &str) -> Option<Toast> {
+    if is_call(parts) {
         return None;
     }
     let mut texts: Vec<(usize, &str)> = Vec::new();
@@ -82,6 +89,42 @@ pub fn own(parts: &[Part], exe: &str, app: &str) -> Option<Toast> {
         .fold(0xcbf2_9ce4_8422_2325, |key: u64, byte| (key ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
     let (exe, app, title) = (exe.into(), app.into(), title.into());
     Some(Toast { key, exe, app, title, text, whole, ..Toast::default() })
+}
+
+/// Tells one message of an app from the next in the same window. Zalo sets the size of its
+/// window anew for each, which then differs by a pixel or two, also if they say the same.
+pub struct Says {
+    said: u64,
+    size: (i32, i32),
+    since: Instant,
+    /// When the size changed while the text did not.
+    grown: Option<Instant>,
+}
+
+impl Says {
+    /// The text and the size may change one after the other for the same message.
+    const APART: Duration = Duration::from_millis(300);
+
+    pub fn new(said: u64, size: (i32, i32), now: Instant) -> Self {
+        Self { said, size, since: now, grown: None }
+    }
+
+    /// Whether what stands there now is a new message.
+    pub fn is_new(&mut self, said: u64, size: (i32, i32), now: Instant) -> bool {
+        if said != self.said {
+            *self = Self::new(said, size, now);
+            return true;
+        }
+        let again = self.grown.take_if(|at| now.duration_since(*at) >= Self::APART);
+        self.since = again.unwrap_or(self.since);
+        if size != self.size {
+            self.size = size;
+            if now.duration_since(self.since) >= Self::APART {
+                self.grown.get_or_insert(now);
+            }
+        }
+        again.is_some()
+    }
 }
 
 /// Whether this one letter is the cross of the window: some fonts of signs draw it for a plain letter.
@@ -196,6 +239,21 @@ mod tests {
         assert_eq!(read(&[(Text, "", "Mai"), (Button, "", "Từ chối"), (Button, "", "Nghe máy")]), None);
         // The word alone is no call.
         assert!(read(&[(Text, "", "Mai"), (Text, "", "Nghe nhạc không?")]).is_some());
+    }
+
+    #[test]
+    fn the_same_words_once_more_are_a_new_message() {
+        let begun = Instant::now();
+        let at = |ms| begun + Duration::from_millis(ms);
+        let mut says = Says::new(1, (622, 149), begun);
+        let mut new = |ms, said, wide| says.is_new(said, (wide, 149), at(ms));
+        // The size comes a moment after the text: still the same one.
+        assert!(!new(150, 1, 623) && !new(900, 1, 623));
+        // The same words, three times in a row.
+        assert!(!new(1000, 1, 625) && !new(1150, 1, 625) && new(1300, 1, 625));
+        assert!(!new(1400, 1, 627) && new(1750, 1, 628) && new(2100, 1, 628) && !new(9000, 1, 628));
+        // The size first, and then other words: one message, not two.
+        assert!(!new(9100, 1, 630) && new(9250, 2, 630) && !new(9900, 2, 630));
     }
 
     #[test]

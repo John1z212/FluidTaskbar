@@ -27,7 +27,7 @@ use dock_system::{
     com::aside,
     explorer::{Bars, FreeSpace},
     guard,
-    home::{data_dir, own_name, taskbar_backup},
+    home::{data_dir, fetch_spare, keep_spare, own_name, taskbar_backup},
     keys::{self, KeySignal},
     log,
     pins::windows_pins,
@@ -155,6 +155,8 @@ pub fn run(args: Args) -> std::result::Result<(), Error> {
     if let Some(recorder) = &host.recorder {
         recorder.save()?;
     }
+    drop(host);
+    keep_spare();
     log!("dock: ended");
     result
 }
@@ -240,6 +242,7 @@ struct Host {
 
 impl Host {
     fn new(hwnd: HWND, args: Args, watch: WindowWatch) -> std::result::Result<Self, Error> {
+        fetch_spare();
         let mut config = Config::load(&data_dir()?.join("config.json"));
         speak(config.speech);
         config.hover = args.hover.unwrap_or(config.hover);
@@ -296,6 +299,7 @@ impl Host {
             give_back();
         }
         log!("dock: started");
+        aside("spare", keep_spare);
         thumbnails::give_back();
         host.content.want_banners();
         if !host.content.config.options[Toggle::Banners] {
@@ -372,6 +376,7 @@ impl Host {
         if let Err(e) = data_dir().and_then(|dir| self.content.config.save(&dir.join("config.json"))) {
             log!("dock: the settings could not be saved: {e}");
         }
+        aside("spare", keep_spare);
     }
 
     /// Whether the glass bends the screen behind it, and not only the wallpaper.

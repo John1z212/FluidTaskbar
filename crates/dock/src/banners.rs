@@ -15,7 +15,7 @@ use dock_core::{
 };
 use dock_render::Align;
 use dock_system::{
-    actions::let_others_front,
+    actions::{let_others_front, open},
     toasts::{Toasts, usual_time},
 };
 
@@ -54,6 +54,8 @@ pub struct Banners {
     /// The apps with their own that it was told of.
     apps: BTreeMap<String, bool>,
     list: Vec<Banner>,
+    /// What is there now, also if it was put away.
+    now: Vec<Toast>,
     /// Those that were put away, and when. Windows may still have them for a moment.
     gone: HashMap<u64, (Toast, Instant)>,
 }
@@ -66,6 +68,15 @@ impl Banners {
     fn get(&self, key: u64) -> Option<&Toast> {
         self.list.iter().map(|banner| &banner.toast).find(|toast| toast.key == key)
     }
+}
+
+/// Which of those that are there now a click on `toast` is for: itself, or for an earlier message
+/// of an app the last one of the same person, as that opens the same chat.
+fn stands_for(toast: &Toast, there: &[Toast]) -> Option<u64> {
+    if toast.exe.is_empty() || there.iter().any(|now| now.key == toast.key) {
+        return Some(toast.key);
+    }
+    there.iter().find(|now| now.exe == toast.exe && now.title == toast.title).map(|now| now.key)
 }
 
 impl Content {
@@ -85,9 +96,23 @@ impl Content {
 
     /// Those that Windows would show now.
     pub fn take_toasts(&mut self, toasts: Vec<Toast>, now: Instant) {
-        let Banners { list, gone, .. } = &mut self.banners;
+        let Banners { list, gone, now: there, .. } = &mut self.banners;
+        there.clone_from(&toasts);
         gone.retain(|key, _| toasts.iter().any(|toast| toast.key == *key));
-        list.retain(|banner| toasts.iter().any(|toast| toast.key == banner.toast.key));
+        // An app says the next thing in the same window. What it said before stays for its time.
+        let mut before: HashMap<String, usize> = HashMap::new();
+        for banner in list.iter().filter(|banner| toasts.iter().all(|toast| toast.key != banner.toast.key)) {
+            *before.entry(banner.toast.exe.clone()).or_default() += 1;
+        }
+        list.retain(|Banner { toast, .. }| {
+            if toasts.iter().any(|now| now.key == toast.key) {
+                return true;
+            }
+            let Some(left) = before.get_mut(&toast.exe) else { return false };
+            *left -= 1;
+            // Only the latest, or many in a row would go on for minutes.
+            !toast.exe.is_empty() && *left < MOST - 1 && toasts.iter().any(|now| now.exe == toast.exe)
+        });
         for toast in toasts.into_iter().filter(|toast| !gone.contains_key(&toast.key)) {
             match list.iter_mut().find(|known| known.toast.key == toast.key) {
                 Some(known) => known.toast = toast,
@@ -147,18 +172,23 @@ impl Content {
 
     /// Does what the user wants with one. It goes at once, whatever Windows still does.
     fn press_banner(&mut self, key: u64, what: Press) {
-        let Banners { watch, list, gone, .. } = &mut self.banners;
+        let Banners { watch, list, gone, now: there, .. } = &mut self.banners;
         let Some(at) = list.iter().position(|banner| banner.toast.key == key) else { return };
-        gone.insert(key, (list.remove(at).toast, Instant::now()));
+        let toast = list.remove(at).toast;
+        gone.insert(key, (toast.clone(), Instant::now()));
         if self.panels.answers == Some(key) {
             self.panels.answers = None;
         }
-        if let Some(watch) = watch {
-            if what != Press::Away {
-                // The app is opened by a program that the user has not touched.
-                let_others_front();
-            }
-            watch.press(key, what);
+        let Some(watch) = watch else { return };
+        if what == Press::Away {
+            return watch.press(key, what);
+        }
+        // The app is opened by a program that the user has not touched.
+        let_others_front();
+        match stands_for(&toast, there) {
+            Some(key) => watch.press(key, what),
+            // Its window tells of somebody else by now.
+            None => open(&toast.exe, |_| {}),
         }
     }
 
@@ -328,6 +358,27 @@ mod tests {
         assert!(content.banners.any());
         content.take_toasts(Vec::new(), now);
         assert!(!content.banners.any() && content.banners.gone.is_empty());
+    }
+
+    #[test]
+    fn many_messages_in_a_row_stand_below_each_other_and_the_oldest_make_room() {
+        let (mut content, now) = (content().0, Instant::now());
+        let says = |key, who: &str| Toast { exe: r"C:\Zalo.exe".into(), title: who.into(), ..toast(key, false) };
+        let shown = |content: &Content| content.banners.list.iter().map(|one| one.toast.key).collect::<Vec<_>>();
+        for key in 1..=5 {
+            content.take_toasts(vec![toast(90, false), says(key, "Mai")], now);
+        }
+        assert_eq!(shown(&content), [90, 3, 4, 5]);
+        // One that was put away does not come back, and a click on an earlier one is for the last.
+        content.press_banner(5, Press::Away);
+        content.take_toasts(vec![toast(90, false), says(5, "Mai")], now);
+        assert_eq!(shown(&content), [90, 3, 4]);
+        let there = &content.banners.now;
+        assert_eq!((stands_for(&says(3, "Mai"), there), stands_for(&says(3, "Lan"), there)), (Some(5), None));
+        assert_eq!(stands_for(&toast(7, false), there), Some(7));
+        // The app takes its window away, as when the user opens it.
+        content.take_toasts(vec![toast(90, false)], now);
+        assert_eq!(shown(&content), [90]);
     }
 
     #[test]

@@ -3,13 +3,14 @@
 //! whatever Windows keeps silent, or does not show over a film, does not come here either.
 //!
 //! Some apps draw notifications in a small window of their own. Those of the apps the user
-//! chose are read and hidden in the same way, but only once they could be read.
+//! chose are hidden the moment they come, and given back if they cannot be read. An app that
+//! uses its window again finds it hidden still, so nothing of the next one flashes up.
 //!
 //! Nothing Windows remembers is changed. Only until the user signs out it leaves them on the
 //! screen for longer, as the dock says when they go. `give_back` ends both.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     ffi::c_void,
     sync::mpsc::{Receiver, Sender, channel},
@@ -17,11 +18,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dock_core::toasts::{Kind, Part, Press, Toast, own, toasts};
+use dock_core::toasts::{Kind, Part, Press, Says, Toast, is_call, own, toasts};
 use windows::{
     Win32::{
         Foundation::{COLORREF, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
-        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient},
+        Graphics::Gdi::{
+            GetMonitorInfoW, IntersectRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+        },
         System::{
             Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, SAFEARRAY},
             Ole::SafeArrayDestroy,
@@ -34,10 +37,11 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, BSTR, Interface, PCWSTR, Result, w},
+    core::{BOOL, BSTR, Interface, Result, w},
 };
 
 use crate::{
+    home::own_name,
     language::number,
     log,
     programs::{name_of, program},
@@ -49,7 +53,14 @@ const LONG: usize = 300;
 /// How often the window is read until something is in it, for how long at most, and then.
 const FIRST: Duration = Duration::from_millis(20);
 const EMPTY: Duration = Duration::from_millis(2000);
-const AGAIN: Duration = Duration::from_millis(300);
+const AGAIN: Duration = Duration::from_millis(150);
+/// Zalo at times closes its window for the next message and opens it again at once. Until this
+/// has passed nothing of the app counts as gone.
+const REOPENS: Duration = Duration::from_millis(400);
+/// A hidden window of an app that cannot be read is given back after this.
+const UNREAD: Duration = Duration::from_millis(1000);
+/// While its program is busy that does not count, for so long. What has been read already stays.
+const BUSY: Duration = Duration::from_secs(5);
 /// Windows leaves them for a little longer than the user chose.
 const LONGER: Duration = Duration::from_millis(1500);
 
@@ -58,11 +69,17 @@ const GROWS: Duration = Duration::from_millis(600);
 /// What goes by itself after a time like this may have been one.
 const PASSES: std::ops::Range<Duration> = Duration::from_secs(2)..Duration::from_secs(60);
 /// The mark on a window that is hidden from here, for `give_back`. One more if it had layers.
-const UNSEEN: PCWSTR = w!("TaskbarDockUnseen");
+const UNSEEN: &str = "TaskbarDockUnseen";
+/// An app that hangs is not waited for any longer.
+const ANSWERS_MS: u32 = 300;
 
 thread_local! {
     /// What happened to windows since the last look.
     static HEARD: RefCell<Vec<(Change, isize)>> = const { RefCell::new(Vec::new()) };
+    /// The apps whose own ones the dock shows, and those it knows of.
+    static APPS: RefCell<BTreeMap<String, bool>> = const { RefCell::new(BTreeMap::new()) };
+    /// So many messages the apps have told themselves.
+    static MESSAGES: Cell<u64> = const { Cell::new(0) };
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -104,54 +121,105 @@ fn is_above(window: HWND) -> bool {
     }
 }
 
-/// Whether a window looks like a notification: small, over the others, in a corner on the
-/// right, and not what the user works in.
-fn is_like_one(window: HWND) -> bool {
+/// Whether a place on a screen is one for a notification: small, and in a corner on the right.
+/// `chosen`: of an app that the user chose. Zalo makes its window a little wider with every
+/// message, until it reaches far beyond the screen, so there only its left edge counts.
+fn is_place(at: RECT, screen: RECT, scale: i32, chosen: bool) -> bool {
+    let (wide, tall) = (at.right - at.left, at.bottom - at.top);
+    let near = |a: i32, b: i32, most: i32| (a - b).abs() <= most * scale / 96;
+    let across = if chosen {
+        at.left >= (screen.left + screen.right) / 2
+            && at.left < screen.right
+            && at.right >= screen.right - 40 * scale / 96
+    } else {
+        wide <= 560 * scale / 96 && near(at.right, screen.right, 40)
+    };
+    across
+        && wide >= 200 * scale / 96
+        && (50 * scale / 96..=320 * scale / 96).contains(&tall)
+        && (near(at.bottom, screen.bottom, 110) || near(at.top, screen.top, 60))
+}
+
+/// Whether a window looks like a notification: over the others, in its place, and not what
+/// the user works in. Whether it shows is not asked.
+fn is_like_one(window: HWND, chosen: bool) -> bool {
     let (mut at, mut about) =
         (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
     // SAFETY: Plain questions with valid outputs.
     unsafe {
-        let style = WINDOW_EX_STYLE(GetWindowLongW(window, GWL_EXSTYLE) as u32);
-        let asked = GetWindowRect(window, &mut at).is_ok()
-            && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut about).as_bool();
-        if !asked
-            || !style.contains(WS_EX_TOPMOST)
-            || !IsWindowVisible(window).as_bool()
-            || GetForegroundWindow() == window
-        {
-            return false;
-        }
-        let (wide, tall, screen) = (at.right - at.left, at.bottom - at.top, about.rcMonitor);
-        let scale = GetDpiForWindow(window).max(96) as i32;
-        let near = |a: i32, b: i32, most: i32| (a - b).abs() <= most * scale / 96;
-        (200 * scale / 96..=560 * scale / 96).contains(&wide)
-            && (50 * scale / 96..=320 * scale / 96).contains(&tall)
-            && near(at.right, screen.right, 40)
-            && (near(at.bottom, screen.bottom, 110) || near(at.top, screen.top, 60))
+        is_above(window)
+            && GetWindowRect(window, &mut at).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut about).as_bool()
+            && GetForegroundWindow() != window
+            && is_place(at, about.rcMonitor, GetDpiForWindow(window).max(96) as i32, chosen)
     }
+}
+
+fn is_seen(window: HWND) -> bool {
+    // SAFETY: A plain question.
+    unsafe { IsWindowVisible(window) }.as_bool()
+}
+
+fn file_of(exe: &str) -> String {
+    exe.rsplit('\\').next().unwrap_or_default().to_lowercase()
+}
+
+/// Whether the dock shows the notifications that the program of this window draws.
+fn is_chosen(window: HWND) -> bool {
+    APPS.with_borrow(|apps| apps.values().any(|on| *on) && apps.get(&file_of(&exe_of(window))) == Some(&true))
+}
+
+fn is_known(file: &str) -> bool {
+    APPS.with_borrow(|apps| apps.contains_key(file))
+}
+
+/// Whether it looks like a notification that the dock shows instead.
+fn is_ours(window: HWND) -> bool {
+    is_above(window) && is_chosen(window) && is_like_one(window, true)
+}
+
+/// Whether its program is there to hear of a new style. Windows would wait for it without end.
+fn answers(window: HWND) -> bool {
+    let how = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT;
+    // SAFETY: A message without any meaning; the time is limited.
+    unsafe { SendMessageTimeoutW(window, WM_NULL, WPARAM(0), LPARAM(0), how, ANSWERS_MS, None) }.0 != 0
 }
 
 /// Has nobody see a window, nor click on it, or gives it back. Returns whether that worked.
 fn hide(window: HWND, on: bool) -> bool {
+    let name = own_name(UNSEEN);
     let (layered, through) = (WS_EX_LAYERED.0 as i32, WS_EX_TRANSPARENT.0 as i32);
     // SAFETY: Plain calls; they fail if the window is gone. The mark is a number.
     unsafe {
-        let (style, mark) = (GetWindowLongW(window, GWL_EXSTYLE), GetPropW(window, UNSEEN).0 as isize);
-        if on && mark == 0 {
-            let had = style & layered != 0;
+        let (style, mark) = (GetWindowLongW(window, GWL_EXSTYLE), GetPropW(window, &name).0 as isize);
+        let unseen = || {
+            let (mut alpha, mut how) = (255, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default());
+            let known = GetLayeredWindowAttributes(window, None, Some(&mut alpha), Some(&mut how));
+            known.is_ok() && how.contains(LWA_ALPHA) && alpha == 0 && style & through != 0
+        };
+        // An app may have set its window up anew.
+        if on && (mark == 0 || !unseen()) {
+            if !answers(window) {
+                return false;
+            }
+            let had = if mark == 0 { style & layered != 0 } else { mark != 1 };
             SetWindowLongW(window, GWL_EXSTYLE, style | layered | through);
             if SetLayeredWindowAttributes(window, COLORREF(0), 0, LWA_ALPHA).is_err() {
                 // It draws its layers itself.
                 SetWindowLongW(window, GWL_EXSTYLE, style);
                 return false;
             }
-            return SetPropW(window, UNSEEN, Some(HANDLE((1 + isize::from(had)) as *mut c_void))).is_ok();
+            return SetPropW(window, &name, Some(HANDLE((1 + isize::from(had)) as *mut c_void))).is_ok();
         }
         if !on && mark != 0 {
             let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
+            if !answers(window) {
+                // It can be seen again. The mark stays, and with it the rest is made good later.
+                return false;
+            }
             let kept = if mark == 1 { !(layered | through) } else { !through };
             SetWindowLongW(window, GWL_EXSTYLE, style & kept);
-            let _ = RemovePropW(window, UNSEEN);
+            let _ = RemovePropW(window, &name);
         }
     }
     true
@@ -184,6 +252,16 @@ fn cores() -> Vec<HWND> {
 
 unsafe extern "system" fn give_one_back(window: HWND, _: LPARAM) -> BOOL {
     hide(window, false);
+    true.into()
+}
+
+/// Hides what the chosen apps have ready for their next one, and gives back those of others.
+unsafe extern "system" fn prepare(window: HWND, _: LPARAM) -> BOOL {
+    if !is_seen(window) {
+        hide(window, is_ours(window));
+    } else if !is_chosen(window) {
+        hide(window, false);
+    }
     true.into()
 }
 
@@ -293,7 +371,11 @@ unsafe extern "system" fn happened(
             hide(window, true);
             Change::Windows
         }
-        EVENT_OBJECT_SHOW if is_above(window) => Change::New,
+        EVENT_OBJECT_SHOW if is_above(window) => {
+            // At once, before Windows draws the next picture. What it says is read later.
+            hide(window, is_ours(window) && !is_busy());
+            Change::New
+        }
         EVENT_OBJECT_CLOAKED | EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY => Change::Gone,
         _ => return,
     };
@@ -312,25 +394,55 @@ impl Drop for Hook {
 /// A window with notifications in it.
 struct Open {
     window: isize,
+    came: Instant,
+    /// Since when there is nothing to read.
     since: Instant,
     /// The program that draws it itself, and what the user calls that.
     own: Option<(String, String)>,
+    says: Option<Says>,
     toasts: Vec<Toast>,
     parts: Vec<IUIAutomationElement>,
 }
 
 impl Open {
+    fn new(window: isize, own: Option<(String, String)>) -> Self {
+        let now = Instant::now();
+        Self { window, came: now, since: now, own, says: None, toasts: Vec::new(), parts: Vec::new() }
+    }
+
     /// Reads it anew. Returns whether it is worth another look.
     fn read(&mut self, reader: &Reader) -> bool {
+        let begun = Instant::now();
+        // Zalo does not answer while its big window opens or goes. To ask it all the same would
+        // hold up this thread.
+        let answers = self.own.is_none() || answers(hwnd(self.window));
         // While it goes there may be nothing to read any more.
-        let read = reader.read(hwnd(self.window)).unwrap_or_default();
+        let read = if answers { reader.read(hwnd(self.window)).unwrap_or_default() } else { Vec::new() };
+        let waits = self.own.is_some()
+            && read.is_empty()
+            && (!answers || begun.elapsed().as_millis() > ANSWERS_MS.into())
+            && (!self.toasts.is_empty() || self.came.elapsed() < BUSY);
+        if waits {
+            self.since = Instant::now();
+            return true;
+        }
         let parts: Vec<Part> = read.iter().map(|(part, _)| part.clone()).collect();
-        let found = match &self.own {
+        if self.own.is_some() && is_call(&parts) {
+            // That one is for the app itself, and it must not wait.
+            hide(hwnd(self.window), false);
+        }
+        let mut found = match &self.own {
             None => toasts(&parts),
             Some((exe, app)) => own(&parts, exe, app).into_iter().collect(),
         };
+        if self.own.is_some() {
+            found.iter_mut().for_each(|toast| toast.key = self.key(toast.key));
+        }
         if found.is_empty() && self.toasts.is_empty() {
             // Something else of the same program, or nothing that can be read.
+            if self.own.is_some() && self.since.elapsed() >= UNREAD {
+                hide(hwnd(self.window), false);
+            }
             return self.since.elapsed() < EMPTY;
         }
         if found.is_empty() {
@@ -343,6 +455,23 @@ impl Open {
         self.parts = read.into_iter().map(|(_, element)| element).collect();
         self.toasts = found;
         true
+    }
+
+    /// A key of its own for each message of an app, whatever it says.
+    fn key(&mut self, said: u64) -> u64 {
+        let (mut at, now) = (RECT::default(), Instant::now());
+        // SAFETY: Writes to a valid place; a window that is gone has no size.
+        let _ = unsafe { GetWindowRect(hwnd(self.window), &mut at) };
+        let size = (at.right - at.left, at.bottom - at.top);
+        let new = match &mut self.says {
+            Some(says) => says.is_new(said, size, now),
+            none => {
+                *none = Some(Says::new(said, size, now));
+                true
+            }
+        };
+        MESSAGES.set(MESSAGES.get() + u64::from(new));
+        MESSAGES.get()
     }
 
     fn press(&self, toast: &Toast, what: Press) -> Result<()> {
@@ -384,7 +513,12 @@ impl Open {
 fn click(window: HWND, part: &IUIAutomationElement) -> Result<()> {
     // SAFETY: Plain calls; messages to a window that is gone fail.
     unsafe {
-        let at = part.CurrentBoundingRectangle()?;
+        // A long text may go on far below the window.
+        let (all, mut frame, mut at) = (part.CurrentBoundingRectangle()?, RECT::default(), RECT::default());
+        GetWindowRect(window, &mut frame)?;
+        if !IntersectRect(&mut at, &all, &frame).as_bool() {
+            at = frame;
+        }
         let mut at = POINT { x: (at.left + at.right) / 2, y: (at.top + at.bottom) / 2 };
         let mut on = at;
         let _ = ScreenToClient(window, &mut on);
@@ -418,7 +552,8 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
     }
     let _hooks = [hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED), hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE)];
     let (mut open, mut told): (Vec<Open>, Vec<Toast>) = (Vec::new(), Vec::new());
-    let mut apps = BTreeMap::new();
+    // Since when an app shows nothing any more of what it has told.
+    let mut closed: Option<Instant> = None;
     // New windows, and those that may be of an app which the user does not know of yet.
     let mut new: Vec<(isize, Instant)> = Vec::new();
     let mut passing: Vec<(isize, Instant, String)> = Vec::new();
@@ -426,7 +561,7 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
         let heard = HEARD.with_borrow(|all| !all.is_empty());
         let wait = if heard || !new.is_empty() || open.iter().any(|open| open.toasts.is_empty()) {
             FIRST.as_millis() as u32
-        } else if !open.is_empty() {
+        } else if !open.is_empty() || closed.is_some() {
             AGAIN.as_millis() as u32
         } else {
             u32::MAX
@@ -444,7 +579,14 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
         }
         for ask in asked.try_iter() {
             match ask {
-                Ask::Apps(all) => apps = all,
+                Ask::Apps(all) => {
+                    APPS.set(all);
+                    open.retain(|open| open.own.is_none() || is_chosen(hwnd(open.window)));
+                    // SAFETY: Goes through the windows on the desktop.
+                    unsafe {
+                        let _ = EnumWindows(Some(prepare), LPARAM(0));
+                    }
+                }
                 Ask::Press(key, what) => {
                     let both = |open: &Open| open.toasts.iter().find(|toast| toast.key == key).cloned();
                     if let Some((open, toast)) = open.iter().find_map(|open| Some((open, both(open)?)))
@@ -459,16 +601,18 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
             open.retain(|open| open.window != window);
             match change {
                 Change::Windows => {
-                    let since = Instant::now();
-                    open.push(Open { window, since, own: None, toasts: Vec::new(), parts: Vec::new() });
+                    open.push(Open::new(window, None));
                 }
                 Change::New => new.push((window, Instant::now())),
                 Change::Gone => {
-                    hide(hwnd(window), false);
+                    // One of a chosen app stays as it is, for the next one in it.
+                    if !is_chosen(hwnd(window)) {
+                        hide(hwnd(window), false);
+                    }
                     new.retain(|(known, _)| *known != window);
                     if let Some(at) = passing.iter().position(|(known, ..)| *known == window) {
                         let (_, since, name) = passing.swap_remove(at);
-                        if PASSES.contains(&since.elapsed()) && !apps.contains_key(&name) {
+                        if PASSES.contains(&since.elapsed()) && !is_known(&name) {
                             on(Heard::Own(name));
                         }
                     }
@@ -476,20 +620,27 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
             }
         }
         new.retain(|&(window, since)| {
-            if !is_like_one(hwnd(window)) {
-                return since.elapsed() < GROWS;
+            let (at, chosen) = (hwnd(window), is_chosen(hwnd(window)));
+            if !is_seen(at) || !is_like_one(at, chosen) {
+                let waits = since.elapsed() < GROWS;
+                if !waits && is_seen(at) {
+                    hide(at, false);
+                }
+                return waits;
             }
-            let (exe, class) = (exe_of(hwnd(window)), class_of(hwnd(window)));
-            let name = exe.rsplit('\\').next().unwrap_or_default().to_lowercase();
+            let (exe, class) = (exe_of(at), class_of(at));
+            let name = file_of(&exe);
             // Windows' own programs draw much that is small and in a corner.
             let is_app = !name.is_empty() && class != CORE && class != "tooltips_class32" && class != "#32768";
             if !is_app || exe.to_lowercase().starts_with(r"c:\windows\") || is_busy() {
+                hide(at, false);
                 return false;
             }
-            if apps.get(&name) == Some(&true) {
+            if chosen {
+                hide(at, true);
                 let own = Some((exe.clone(), name_of(None, &exe)));
-                open.push(Open { window, since: Instant::now(), own, toasts: Vec::new(), parts: Vec::new() });
-            } else if !apps.contains_key(&name) {
+                open.push(Open::new(window, own));
+            } else if !is_known(&name) {
                 passing.retain(|(known, ..)| *known != window);
                 passing.push((window, since, name));
             }
@@ -502,7 +653,15 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
             }
             stays
         });
-        let now: Vec<Toast> = open.iter().flat_map(|open| open.toasts.iter().cloned()).collect();
+        let mut now: Vec<Toast> = open.iter().flat_map(|open| open.toasts.iter().cloned()).collect();
+        let is_closed = |toast: &&Toast| !toast.exe.is_empty() && now.iter().all(|now| now.exe != toast.exe);
+        let left: Vec<Toast> = told.iter().filter(is_closed).cloned().collect();
+        if left.is_empty() || closed.is_some_and(|since| since.elapsed() >= REOPENS) {
+            closed = None;
+        } else {
+            closed.get_or_insert_with(Instant::now);
+            now.extend(left);
+        }
         if now != told {
             on(Heard::Now(now.clone()));
             told = now;
@@ -577,6 +736,22 @@ fn key_of(numbers: *mut SAFEARRAY) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_grows_beyond_the_screen_is_still_a_notification_of_a_chosen_app() {
+        let screen = RECT { left: 0, top: 0, right: 3200, bottom: 2000 };
+        let is = |left, top, wide, tall, chosen| {
+            let at = RECT { left, top, right: left + wide, bottom: top + tall };
+            is_place(at, screen, 192, chosen)
+        };
+        // Zalo's, as measured: it begins in the corner and grows with every message.
+        assert!(is(2576, 1848, 640, 154, false) && is(2576, 1848, 640, 154, true));
+        assert!([762, 804, 3000].iter().all(|wide| is(2576, 1848, *wide, 154, true)));
+        assert!(!is(2576, 1848, 804, 154, false));
+        // Its other windows: across the screen, in the middle, or as tall as a list.
+        assert!(!is(-11, 77, 3223, 1934, true) && !is(716, 408, 1783, 1410, true) && !is(2576, 700, 640, 154, true));
+        assert!(!is(2576, 1200, 640, 800, true) && !is(1300, 1848, 640, 154, true));
+    }
 
     #[test]
     fn windows_has_all_that_the_reader_needs() {

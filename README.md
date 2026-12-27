@@ -133,7 +133,7 @@ The dock has no account and sends no statistics. It asks the internet only for w
 
 Two more things go online only when you click them: a web search opens Google in your browser, and "Get Everything" downloads that program with winget.
 
-Settings, notes and reminders stay in the folder `data` beside the program, so do not share that folder. The log in there has no window titles, notifications or typed text.
+Settings, notes and reminders stay in the folder `data` beside the program, so do not share that folder. The log in there has no window titles, notifications or typed text. A spare copy of the settings, notes and reminders is kept in `%APPDATA%\FluidTaskbar`; the dock takes them from there if `data` is gone. To remove everything, delete both folders.
 
 ## Good to know
 
@@ -141,6 +141,7 @@ Settings, notes and reminders stay in the folder `data` beside the program, so d
 - It needs Windows 11. Windows 10 is not supported.
 - Pairing a new Bluetooth device still happens in Windows Settings; the dock connects those that are paired.
 - Exchange rates are given in Vietnamese dong.
+- If you also use GlassTopBar: while its notifications are on, it turns the banners of Windows off, so the dock then shows only those of apps that draw their own, such as Zalo. Choose one of the two. To have them on the dock, turn notifications off in GlassTopBar; to have them on the bar, turn off "Show new notifications on the dock" under Settings, System.
 
 <details>
 <summary><b>Does it replace Explorer or change Windows?</b></summary>
