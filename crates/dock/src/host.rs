@@ -43,7 +43,9 @@ use dock_system::{
     toasts::{self, Heard},
     tray::Said,
     watch::Watch,
-    window_list::{self, Signal, WindowWatch, exists, fills_screen, from_the_top, front, process_of, topmost},
+    window_list::{
+        self, Signal, WindowWatch, exists, fills_screen, from_the_top, front, has_screen, process_of, topmost,
+    },
 };
 use windows::{
     Win32::{
@@ -699,6 +701,10 @@ impl Host {
             if there {
                 self.dues.set(Due::Tray, Some(now + wait));
                 if let Some(bar) = &self.bar {
+                    if self.full {
+                        // That window may be one of those that are always on top, too.
+                        bar.rise()?;
+                    }
                     let (_, monitor, _) = bar.stands_at();
                     self.stage.prepare(bar.device(), bar.lowest(), monitor);
                 }
@@ -1198,8 +1204,9 @@ impl Host {
         }
         // Before the keys: it tells whether an app has the whole screen.
         self.make_room(todo.cover, now)?;
+        window_list::mind_whole(self.content.front.filter(|_| self.full));
         let bar = !self.peek && self.bar.is_some();
-        let (tests, free) = (self.args.test_windows.is_some(), !self.full && !self.unseen());
+        let (tests, free) = (self.args.test_windows.is_some(), !self.unseen());
         keys::take((self.replace || tests) && bar && self.content.config.win_key == WinKeyFor::Dock);
         let may = (self.replace || tests) && bar && free;
         let config = &self.content.config;
@@ -1343,7 +1350,7 @@ impl Host {
         // Nothing flies while an app fills the screen.
         let free = |ids: &[WindowId]| {
             let mut all = [content.front].into_iter().chain(ids.iter().map(|id| Some(*id)));
-            config.minimised != Style::Windows && !still && !all.any(|id| full_screen.is_on(id))
+            config.minimised != Style::Windows && !still && !all.any(|id| full_screen.is_on(id, has_screen))
         };
         for wish in wishes {
             self.flights.ask(&ground, wish, free(&[wish.0]));
@@ -1388,7 +1395,7 @@ impl Host {
         let (place, monitor, _) = bar.stands_at();
         let config = &self.content.config;
         let (dodges, hides) = (config.maximized == Maximized::Dodge, config.options[Toggle::HideFull]);
-        let full = self.full_screen.is_on(self.content.front);
+        let full = self.full_screen.is_on(self.content.front, has_screen);
         // Noted also when it ends, or the keys would stay with Windows.
         let begins = !replace(&mut self.full, full) && full;
         // Away from windows every look is for this.

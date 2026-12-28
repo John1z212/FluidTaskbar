@@ -41,7 +41,13 @@ pub struct May {
 /// The keys that went down for the dock and are still down. Nobody else hears of them until
 /// they come up, even if Alt came up before.
 #[derive(Debug, Default)]
-pub struct AltTab(Vec<VIRTUAL_KEY>);
+pub struct AltTab {
+    kept: Vec<VIRTUAL_KEY>,
+    /// Windows got the first Tab, and goes on until Alt comes up. Otherwise both would show the windows.
+    windows_turns: bool,
+    /// Windows got Win+Tab the last time. Its list may still be there.
+    pub windows_all: bool,
+}
 
 fn is_alt(key: VIRTUAL_KEY) -> bool {
     [VK_MENU, VK_LMENU, VK_RMENU].contains(&key)
@@ -56,17 +62,19 @@ fn is_for_all(key: VIRTUAL_KEY) -> bool {
 impl AltTab {
     /// Forgets the keys: after the lock screen nobody tells that they came up.
     pub fn forget(&mut self) {
-        self.0.clear();
+        *self = Self::default();
     }
 
     /// `passes`: the keys that never concern it, which are Shift, Ctrl, Alt and Windows.
     pub fn seen(&mut self, key: VIRTUAL_KEY, down: bool, passes: bool, held: Held, may: May, going: Going) -> Answer {
         if passes {
+            // Also when it goes down: a game may have kept to itself that it came up.
+            self.windows_turns &= !is_alt(key);
             return Answer::Pass((going == Going::Turns && !down && is_alt(key)).then_some(Turn::Choose));
         }
-        let kept = self.0.contains(&key);
+        let kept = self.kept.contains(&key);
         if !down {
-            self.0.retain(|other| *other != key);
+            self.kept.retain(|other| *other != key);
             // One that went down before is still waited for elsewhere.
             return if kept { Answer::Keep(None, false) } else { Answer::Pass(None) };
         }
@@ -82,17 +90,20 @@ impl AltTab {
             (!kept).then_some(Turn::Cancel)
         } else if going != Going::No {
             going_on(key, held.shift, kept)
-        } else if tab && may.turns && held.alt && !held.windows {
+        } else if tab && may.turns && !self.windows_turns && held.alt && !held.windows {
             Some(Turn::Begin { back: held.shift })
         } else if tab && may.all && held.windows && !held.alt && !held.shift {
+            self.windows_all = false;
             Some(Turn::Spread)
         } else if kept {
             None
         } else {
+            self.windows_turns |= tab && held.alt && !held.windows;
+            self.windows_all |= tab && held.windows && !held.alt && !held.shift;
             return Answer::Pass(None);
         };
         if !kept {
-            self.0.push(key);
+            self.kept.push(key);
         }
         Answer::Keep(turn, !kept)
     }
@@ -234,6 +245,32 @@ mod tests {
         // Whatever is typed meanwhile gets nowhere.
         assert_eq!(on(&mut state, VK_F4, true, ALT, true), Answer::Keep(None, true));
         assert_eq!(on(&mut state, VK_F4, false, ALT, true), Answer::Keep(None, false));
+    }
+
+    #[test]
+    fn who_got_the_first_tab_goes_on() {
+        let mut state = AltTab::default();
+        let none = May { turns: false, all: false };
+        assert_eq!(state.seen(VK_TAB, true, false, ALT, none, Going::No), PASS);
+        on(&mut state, VK_TAB, false, ALT, false);
+        // Meanwhile the list of Windows is in front and no longer the full screen: the dock may again.
+        assert_eq!(on(&mut state, VK_TAB, true, ALT, false), PASS, "not two lists at once");
+        on(&mut state, VK_TAB, false, ALT, false);
+        on(&mut state, VK_LMENU, false, Held::default(), false);
+        assert_eq!(on(&mut state, VK_TAB, true, ALT, false), Answer::Keep(Some(Turn::Begin { back: false }), true));
+
+        let mut state = AltTab::default();
+        // The game ended before Alt came up, or kept that to itself.
+        state.seen(VK_TAB, true, false, ALT, none, Going::No);
+        on(&mut state, VK_TAB, false, ALT, false);
+        on(&mut state, VK_LMENU, true, ALT, false);
+        assert_eq!(on(&mut state, VK_TAB, true, ALT, false), Answer::Keep(Some(Turn::Begin { back: false }), true));
+
+        let mut state = AltTab::default();
+        state.seen(VK_TAB, true, false, WIN, none, Going::No);
+        assert!(state.windows_all);
+        on(&mut state, VK_TAB, true, WIN, false);
+        assert!(!state.windows_all, "the dock has it now");
     }
 
     #[test]

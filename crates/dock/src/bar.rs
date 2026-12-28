@@ -660,6 +660,11 @@ impl Bar {
         Ok(())
     }
 
+    /// Lies above all others again.
+    pub fn rise(&self) -> Result<()> {
+        self.place(true)
+    }
+
     /// `first`: above all others. Not when it only grows, as the menu of a program may be open.
     fn place(&self, first: bool) -> Result<()> {
         for (hwnd, r) in [(self.windows.0, self.layout.window), (self.windows.1, self.layout.bar)] {

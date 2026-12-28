@@ -118,9 +118,10 @@ impl FullScreen {
         self.seen.take_if(|id| !lives(*id));
     }
 
-    /// Whether the window in use fills the screen.
-    pub fn is_on(&self, front: Option<WindowId>) -> bool {
-        front.is_some_and(|id| self.seen == Some(id) || self.told.contains(&id))
+    /// Whether the window in use fills the screen. `fills` looks at one now: Windows does not
+    /// always tell when it ends.
+    pub fn is_on(&self, front: Option<WindowId>, fills: impl Fn(WindowId) -> bool) -> bool {
+        front.is_some_and(|id| (self.seen == Some(id) || self.told.contains(&id)) && fills(id))
     }
 }
 
@@ -237,14 +238,17 @@ mod tests {
         let mut full = FullScreen::default();
         full.told(7, true);
         full.told(7, true);
-        assert!(full.is_on(Some(7)));
+        assert!(full.is_on(Some(7), |_| true));
         // A video goes on while something else is used, and is there again afterwards.
         full.front(3, false);
-        assert!(!full.is_on(Some(3)) && !full.is_on(None));
+        assert!(!full.is_on(Some(3), |_| true) && !full.is_on(None, |_| true));
         full.front(7, true);
-        assert!(full.is_on(Some(7)));
+        assert!(full.is_on(Some(7), |_| true));
         full.told(7, false);
-        assert!(!full.is_on(Some(7)), "what Windows says is newer than what was seen");
+        assert!(!full.is_on(Some(7), |_| true), "what Windows says is newer than what was seen");
+        // It never said that this one ended.
+        full.told(4, true);
+        assert!(full.is_on(Some(4), |_| true) && !full.is_on(Some(4), |_| false));
     }
 
     #[test]
@@ -255,20 +259,20 @@ mod tests {
         full.front(7, true);
         full.keep(|id| id == 8);
         // Another window with the same number.
-        assert!(!full.is_on(Some(7)));
-        assert!(full.is_on(Some(8)));
+        assert!(!full.is_on(Some(7), |_| true));
+        assert!(full.is_on(Some(8), |_| true));
     }
 
     #[test]
     fn a_game_fills_the_screen_from_the_start() {
         let mut full = FullScreen::default();
         full.front(9, true);
-        assert!(full.is_on(Some(9)));
+        assert!(full.is_on(Some(9), |_| true));
         full.front(3, false);
-        assert!(!full.is_on(Some(3)));
+        assert!(!full.is_on(Some(3), |_| true));
         // Told before the window has its new size.
         full.told(5, true);
         full.front(5, false);
-        assert!(full.is_on(Some(5)));
+        assert!(full.is_on(Some(5), |_| true));
     }
 }

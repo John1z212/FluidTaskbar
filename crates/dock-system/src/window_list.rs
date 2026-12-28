@@ -5,6 +5,8 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     mem::size_of,
+    sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed},
+    thread,
     time::Duration,
 };
 
@@ -30,7 +32,7 @@ use windows::{
             Shell::{
                 IVirtualDesktopManager,
                 PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
-                VirtualDesktopManager,
+                QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, VirtualDesktopManager,
             },
             WindowsAndMessaging::*,
         },
@@ -38,7 +40,10 @@ use windows::{
     core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, PWSTR, Result, interface, w},
 };
 
-use crate::programs::{Program, name_of, program, take};
+use crate::{
+    log,
+    programs::{Program, name_of, program, take},
+};
 
 // Not in the `windows` crate: the plain codes with the "high bit" set.
 const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | 0x8000;
@@ -313,14 +318,75 @@ pub fn exists(id: WindowId) -> bool {
 
 /// Whether an app covers the main screen with this window, without a frame.
 pub fn fills_screen(id: WindowId) -> bool {
+    // A maximised window has its frame just outside the screen.
+    has_screen(id) && !is_framed(id)
+}
+
+fn is_framed(id: WindowId) -> bool {
+    styles(id).0 & WS_CAPTION.0 == WS_CAPTION.0
+}
+
+/// Whether a window of which Windows said so still covers the main screen. Some keep their frame.
+pub fn has_screen(id: WindowId) -> bool {
     let mut rect = RECT::default();
     // SAFETY: A valid output and plain questions.
     let (known, w, h) = unsafe {
         (GetWindowRect(hwnd(id), &mut rect).is_ok(), GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
     };
     let covers = rect.left <= 0 && rect.top <= 0 && rect.right >= w && rect.bottom >= h;
-    // A maximised window has its frame just outside the screen.
-    known && covers && styles(id).0 & WS_CAPTION.0 != WS_CAPTION.0 && is_shown(id)
+    // SAFETY: A plain question.
+    known && covers && is_shown(id) && !(is_framed(id) && unsafe { IsZoomed(hwnd(id)) }.as_bool())
+}
+
+/// The window that has the whole screen, and the one of a game that has it for itself: the graphics
+/// card draws that one, and nothing can be seen above it. 0: none.
+static WHOLE: AtomicIsize = AtomicIsize::new(0);
+static ALONE: AtomicIsize = AtomicIsize::new(0);
+/// Tells a thread that looks after an earlier one to end.
+static ROUND: AtomicU32 = AtomicU32::new(0);
+
+/// Sees every second whether this window, which has the whole screen, has it for itself. A thread
+/// does it, as Windows now and then takes 0.4 s to answer: a key that waits as long goes to Windows.
+pub fn mind_whole(window: Option<WindowId>) {
+    let id = window.unwrap_or(0);
+    if WHOLE.swap(id, Relaxed) == id {
+        return;
+    }
+    let round = ROUND.fetch_add(1, Relaxed) + 1;
+    ALONE.store(0, Relaxed);
+    if id == 0 {
+        return;
+    }
+    let look = move || {
+        while ROUND.load(Relaxed) == round {
+            // SAFETY: A plain question.
+            let alone =
+                unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN);
+            if ROUND.load(Relaxed) == round {
+                ALONE.store(if alone { id } else { 0 }, Relaxed);
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    };
+    if let Err(e) = thread::Builder::new().name("whole screen".into()).spawn(look) {
+        log!("windows: nobody sees whether a game has the screen for itself: {e}");
+    }
+}
+
+/// Whether the window in front is a game that has the screen for itself. Asks nobody.
+pub fn has_screen_alone() -> bool {
+    let alone = ALONE.load(Relaxed);
+    // SAFETY: A plain question.
+    alone != 0 && unsafe { GetForegroundWindow() }.0 as isize == alone
+}
+
+/// Whether Windows shows its own list of windows, for Alt+Tab or Win+Tab.
+pub fn windows_switches() -> bool {
+    let mut class = [0; 40];
+    // SAFETY: A plain question; the buffer carries its length.
+    let count = unsafe { GetClassNameW(GetForegroundWindow(), &mut class) } as usize;
+    // The second is that of Windows 10.
+    ["XamlExplorerHostIslandWindow", "MultitaskingViewFrame"].contains(&&*String::from_utf16_lossy(&class[..count]))
 }
 
 /// Where a window is seen, without its invisible frame. `None` while it is minimised or

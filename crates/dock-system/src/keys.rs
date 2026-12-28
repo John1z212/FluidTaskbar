@@ -29,6 +29,7 @@ use crate::{
     actions::{OWN_KEY, input, press_windows, send},
     alt_tab::{AltTab, Answer, Going, Held, May},
     log,
+    window_list::{has_screen_alone, windows_switches},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,11 +235,17 @@ fn keep_tab(key: VIRTUAL_KEY, down: bool) -> bool {
         alt: is_down(VK_MENU),
         windows: is_down(VK_LWIN) || is_down(VK_RWIN),
     };
-    let (may, going) = (May { turns: SWITCHES.load(Relaxed), all: SPREADS.load(Relaxed) }, going());
+    let (mut may, going) = (May { turns: SWITCHES.load(Relaxed), all: SPREADS.load(Relaxed) }, going());
     let answer = WATCH.with_borrow_mut(|watch| {
         let Some(Watch { tab, win, .. }) = watch else { return Answer::Pass(None) };
         // What is typed goes through here: nothing is asked that is not needed.
         let held = if going != Going::No || key == VK_TAB { held() } else { Held::default() };
+        if key == VK_TAB && down && going == Going::No && (held.alt || held.windows) {
+            let alone = has_screen_alone();
+            may.turns &= !alone;
+            // The same keys again put away the list of Windows.
+            may.all &= !alone && !(tab.windows_all && windows_switches());
+        }
         let answer = tab.seen(key, down, is_modifier(key) || is_windows(key), held, may, going);
         // The Windows key was pressed for this, and not for Start.
         win.alone &= matches!(answer, Answer::Pass(_));
