@@ -63,10 +63,12 @@ float4 drop(float4 pos : SV_Position) : SV_Target {
     float level = log2(max(max(wide / size.x, high / size.y), 1));
     // Softer the more it is glass, as if seen through its depth.
     level += (1.1 + 1.6 * curve) * glass;
-    float3 c;
-    c.r = picture.SampleLevel(smooth, uv + off * 0.93, level).r;
-    c.g = picture.SampleLevel(smooth, uv + off, level).g;
-    c.b = picture.SampleLevel(smooth, uv + off * 1.07, level).b;
+    float3 c = picture.SampleLevel(smooth, uv + off, level).rgb;
+    // Only the rim bends, and most of a large window is not rim.
+    [branch] if (curve > 0) {
+        c.r = picture.SampleLevel(smooth, uv + off * 0.93, level).r;
+        c.b = picture.SampleLevel(smooth, uv + off * 1.07, level).b;
+    }
 
     float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
     c = lerp(c, lerp(luma.xxx, c, 1.25), glass);

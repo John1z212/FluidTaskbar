@@ -1115,7 +1115,8 @@ pub mod tests {
     fn a_day_of_the_month_lists_what_there_is_to_do() {
         use dock_core::dates::{date_of, day_number};
         let (mut content, _) = content();
-        let then = (day_number(2026, 12, 25) * 86_400 + 6 * 3600) as f64;
+        // Far ahead: typing asks the real clock, and refuses what has passed.
+        let then = (day_number(2126, 12, 25) * 86_400 + 6 * 3600) as f64;
         (content.shelf.known.now, content.shelf.known.east) = (then, 7 * 3600);
         content.panels.open = Some(Panel::Notes);
         content.begin_board();
@@ -1149,10 +1150,10 @@ pub mod tests {
         let page = content.board(&mut wide);
         // One list has those of all days, beside the month, and the panel is as tall as before.
         assert!(page.size == plain.size && page.size.0 > page.size.1);
-        for wanted in ["họp", "15:00", "Thứ hai, 28/12", "nộp bài", "Hôm nay, 25/12"] {
+        for wanted in ["họp", "15:00", "Thứ bảy, 28/12", "nộp bài", "Hôm nay, 25/12"] {
             assert!(says(&page).iter().any(|word| word == wanted), "{wanted}");
         }
-        assert_eq!(date_of(day), (2026, 12, 28));
+        assert_eq!(date_of(day), (2126, 12, 28));
         // A click says that it is done; it stays, and calls nobody.
         let which = all[1].id;
         let row = page.parts.iter().find(|part| part.id == id(("to do", which, "whole"))).unwrap();

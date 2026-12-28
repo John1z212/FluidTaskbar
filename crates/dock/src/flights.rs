@@ -317,6 +317,7 @@ impl Flights {
                     // Nothing moves yet, and two of them would be too much at once.
                     self.old = None;
                     self.pictures.want(window, Instant::now(), || read(ground, window));
+                    self.make_painter(ground.device);
                     if let (Some(opening), Some(home)) = (self.air.waits(window), self.homes.get(&window).copied()) {
                         // Later it would hold up the first frames.
                         self.seat(ground, window, home, opening);
@@ -374,15 +375,10 @@ impl Flights {
         }
     }
 
-    /// Takes a picture on board and shows it where the way begins. False if that fails.
-    fn board(&mut self, ground: &Ground, window: WindowId, mut picture: FlightPicture) -> bool {
-        let Some(opening) = self.air.waits(window) else { return false };
-        let known = self.homes.get(&window).copied();
-        let same = |at: &Rect| (at.width(), at.height()) == picture.size;
-        let home = if opening { known.filter(same).or_else(|| returns_to(window, picture.size)) } else { known };
-        let Some(home) = home else { return false };
+    /// Takes 40 ms the first time.
+    fn make_painter(&mut self, device: &Device) {
         if self.painter.is_none() {
-            let made = FlightPainter::new(ground.device).and_then(|mut painter| {
+            let made = FlightPainter::new(device).and_then(|mut painter| {
                 if self.measures {
                     painter.measure()?;
                 }
@@ -390,6 +386,15 @@ impl Flights {
             });
             self.painter = made.ok();
         }
+    }
+
+    /// Takes a picture on board and shows it where the way begins. False if that fails.
+    fn board(&mut self, ground: &Ground, window: WindowId, mut picture: FlightPicture) -> bool {
+        let Some(opening) = self.air.waits(window) else { return false };
+        let known = self.homes.get(&window).copied();
+        let same = |at: &Rect| (at.width(), at.height()) == picture.size;
+        let home = if opening { known.filter(same).or_else(|| returns_to(window, picture.size)) } else { known };
+        let Some(home) = home else { return false };
         self.homes.insert(window, home);
         self.seat(ground, window, home, opening);
         let (Some(seat), Some(painter)) = (self.seats.get_mut(&window), &mut self.painter) else { return false };
