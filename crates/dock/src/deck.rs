@@ -815,10 +815,14 @@ impl Deck {
         }
         let (k, c) = if style == WinTab::Planets { LANDS } else { PICKS };
         let leaves = self.leaves();
+        // Or its cross would swing away from below the pointer.
+        let held = self.hovered.filter(|_| !leaves && self.was_at.is_some_and(|at| self.is_on_cross(at)));
         for (n, card) in self.cards.iter_mut().enumerate() {
             (card.pick.k, card.pick.c) = (k, c);
             card.pick.target = if n == self.at && !leaves { ALL } else { 0.0 };
-            if style == WinTab::Line && !calm {
+            if held == Some(card.window) {
+                card.swing.1 = 0.0;
+            } else if style == WinTab::Line && !calm {
                 let (at, speed) = &mut card.swing;
                 *speed += (-SWINGS.0 * *at - SWINGS.1 * *speed) * dt;
                 *at = (*at + *speed * dt).clamp(-WIDEST, WIDEST);

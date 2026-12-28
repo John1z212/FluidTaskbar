@@ -1131,14 +1131,15 @@ impl Host {
     /// Brings the bar to what is known now, and draws it if it is time for that.
     fn show(&mut self, frame: bool, now: Instant) -> Result<()> {
         self.settle(now)?;
-        let mut todo = take(&mut self.todo);
+        let (mut todo, mut elsewhere) = (take(&mut self.todo), false);
         if todo.moved && self.bar.as_ref().is_some_and(|bar| !bar.is_well_placed()) {
             log!("dock: another monitor or card is the right one now");
             self.bar = None;
             self.build();
+            elsewhere = true;
         }
         if let Some(bar) = self.bar.as_mut().filter(|_| todo.moved || todo.repainted) {
-            bar.relayout(&mut self.content, todo.repainted)?;
+            elsewhere |= bar.relayout(&mut self.content, todo.repainted)?;
             self.keep_free();
         }
         if todo.read {
@@ -1180,6 +1181,9 @@ impl Host {
         if todo.moved {
             // Everything may lie elsewhere now.
             self.flights.stop();
+        }
+        if elsewhere {
+            // Not each time Windows tells of the work area: nobody lays the cards out again.
             self.stage.stop();
         }
         self.fly(frame);

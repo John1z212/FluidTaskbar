@@ -336,8 +336,9 @@ impl Bar {
         self.monitor == primary() && !(self.device.is_slow && has_card())
     }
 
-    /// The monitor or its work area may have changed, or the wallpaper has.
-    pub fn relayout(&mut self, content: &mut Content, repainted: bool) -> Result<()> {
+    /// The monitor or its work area may have changed, or the wallpaper has. Returns whether the
+    /// dock lies elsewhere now.
+    pub fn relayout(&mut self, content: &mut Content, repainted: bool) -> Result<bool> {
         let layout = Layout::new(self.monitor, self.replace, &content.config.options)?.fitted(self.width);
         let moved = layout != self.layout;
         if moved {
@@ -352,7 +353,8 @@ impl Bar {
         if !self.is_live() && (moved || repainted) {
             self.show_wallpaper(content)?;
         }
-        self.place(true)
+        self.place(true)?;
+        Ok(moved)
     }
 
     /// Something on the bar came, went or changed its size.
