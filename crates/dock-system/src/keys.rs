@@ -37,7 +37,8 @@ pub enum KeySignal {
     Desktop,
     /// The Windows key was pressed on its own. `heard` says that the dock got this.
     Start,
-    /// It was pressed with a digit, or one of the letters that are about the taskbar.
+    /// It was pressed with a digit, or one of the letters that are about the taskbar. Or Ctrl and
+    /// Escape, which is Start as well.
     With(VIRTUAL_KEY, Ask),
     /// A key came up that may have changed what the keyboard writes.
     Tongue,
@@ -278,6 +279,8 @@ fn keep(key: VIRTUAL_KEY, down: bool) -> bool {
         return true;
     }
     if WALKS.load(Relaxed) && !is_modifier(key) && !is_windows(key) {
+        // Shift and F10 are the key for menus where there is none.
+        let key = if key == VK_F10 && is_down(VK_SHIFT) { VK_APPS } else { key };
         const STEPS: [VIRTUAL_KEY; 10] =
             [VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_TAB, VK_UP, VK_RETURN, VK_SPACE, VK_APPS, VK_ESCAPE];
         // A click means that the user went on elsewhere.
@@ -294,6 +297,10 @@ fn keep(key: VIRTUAL_KEY, down: bool) -> bool {
     let (heard, held) = WATCH.with_borrow_mut(|watch| {
         let Some(Watch { win, .. }) = watch else { return (Heard::Nothing, false) };
         win.alone &= !click || down;
+        // Ctrl may have come up on the screen of Ctrl+Alt+Del, where nobody here hears of it.
+        if key == VK_ESCAPE && !is_down(VK_CONTROL) {
+            win.others &= !(0b111 << 3);
+        }
         (win.seen(key, down), down && win.taken == Some(key))
     });
     if !TAKEN.load(Relaxed) {
@@ -361,7 +368,7 @@ enum Heard {
     Nothing,
     /// The key came up and nothing else was pressed meanwhile.
     Alone,
-    /// Windows and this key.
+    /// Windows and this key, or Ctrl and Escape.
     With(VIRTUAL_KEY, Ask),
 }
 
@@ -415,7 +422,9 @@ impl WinKey {
                 let ours = match key {
                     VIRTUAL_KEY(0x30..=0x39) => true,
                     VK_T => matches!(ask, Ask::Plain | Ask::New),
-                    VK_B | VK_X => ask == Ask::Plain,
+                    VK_A | VK_B | VK_N | VK_Q | VK_S | VK_X => ask == Ask::Plain,
+                    VK_D => ask == Ask::Menu,
+                    VK_ESCAPE => return self.escape(ask),
                     _ => false,
                 };
                 // Held down it comes again and again.
@@ -424,6 +433,14 @@ impl WinKey {
                 }
             }
             (false, false) => self.taken = self.taken.filter(|held| *held != key),
+        }
+        Heard::Nothing
+    }
+
+    /// Ctrl and Escape open Start like the Windows key, and nothing else may be held.
+    fn escape(&mut self, ask: Ask) -> Heard {
+        if ask == Ask::Next && self.down.is_none() && self.taken.replace(VK_ESCAPE) != Some(VK_ESCAPE) {
+            return Heard::With(VK_ESCAPE, ask);
         }
         Heard::Nothing
     }
@@ -498,5 +515,17 @@ mod tests {
         assert_eq!(all(&[(VK_LWIN, true), (VK_B, true), (VK_B, false), (VK_E, true)]), [Heard::With(VK_B, Ask::Plain)]);
         assert_eq!(all(&[(VK_LWIN, true), (VK_LCONTROL, true), (VK_LSHIFT, true), (VK_B, true)]), []);
         assert_eq!(all(&[(VK_1, true)]), []);
+        for key in [VK_A, VK_N, VK_Q, VK_S, VK_X] {
+            assert_eq!(all(&[(VK_LWIN, true), (key, true)]), [Heard::With(key, Ask::Plain)]);
+            // The same with Shift is something else, like a picture of the screen.
+            assert_eq!(all(&[(VK_LWIN, true), (VK_LSHIFT, true), (key, true)]), []);
+        }
+        assert_eq!(all(&[(VK_LWIN, true), (VK_D, true)]), [], "the desktop is for Windows");
+        assert_eq!(all(&[(VK_LWIN, true), (VK_LMENU, true), (VK_D, true)]), [Heard::With(VK_D, Ask::Menu)]);
+        let start = Heard::With(VK_ESCAPE, Ask::Next);
+        assert_eq!(all(&[(VK_LCONTROL, true), (VK_ESCAPE, true), (VK_ESCAPE, true), (VK_ESCAPE, false)]), [start]);
+        assert_eq!(all(&[(VK_ESCAPE, true)]), []);
+        assert_eq!(all(&[(VK_LCONTROL, true), (VK_LSHIFT, true), (VK_ESCAPE, true)]), [], "the Task Manager");
+        assert_eq!(all(&[(VK_LWIN, true), (VK_LCONTROL, true), (VK_ESCAPE, true)]), []);
     }
 }

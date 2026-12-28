@@ -30,6 +30,10 @@ pub fn be_test_copy() {
     TEST_COPY.store(true, Relaxed);
 }
 
+pub fn is_test_copy() -> bool {
+    TEST_COPY.load(Relaxed)
+}
+
 /// A name for the whole system, of its own in a test copy.
 pub fn own_name(name: &str) -> HSTRING {
     if TEST_COPY.load(Relaxed) { format!("{name}.Test").into() } else { name.into() }

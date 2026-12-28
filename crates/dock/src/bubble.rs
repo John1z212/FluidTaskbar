@@ -893,6 +893,25 @@ impl Bubble {
         self.aim();
     }
 
+    /// Whether letters click something here.
+    pub fn takes_letters(&self) -> bool {
+        self.page.is_some() && self.here().any(|live| live.part.letter.is_some())
+    }
+
+    /// What this letter clicks, large or small.
+    pub fn letter(&self, letter: char) -> Option<Does> {
+        self.page.as_ref()?;
+        // Telex makes this one of a W before anybody else gets it.
+        let letter = letter.to_lowercase().next().map(|small| if small == 'ư' { 'w' } else { small });
+        self.here().find(|live| live.part.letter.is_some() && live.part.letter == letter)?.part.click.clone()
+    }
+
+    /// What the right button does to what is chosen.
+    pub fn menu_key(&self) -> Option<Does> {
+        self.page.as_ref()?;
+        self.here().find(|live| Some(live.part.id) == self.chosen)?.part.right.clone()
+    }
+
     /// Chooses another part, or returns what the chosen one stands for.
     pub fn key(&mut self, key: Key) -> Option<Does> {
         self.page.as_ref()?;

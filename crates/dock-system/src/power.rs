@@ -19,6 +19,8 @@ use windows::{
     core::{Error, Owned, PWSTR, Result},
 };
 
+use crate::{home::is_test_copy, log};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Power {
     Lock,
@@ -31,6 +33,10 @@ pub enum Power {
 
 /// Does it the ordinary way: an app with unsaved work can still ask.
 pub fn power(what: Power) -> Result<()> {
+    if is_test_copy() {
+        log!("power: a test copy leaves out {what:?}");
+        return Ok(());
+    }
     let why = SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED;
     // SAFETY: Plain calls without pointers.
     unsafe {

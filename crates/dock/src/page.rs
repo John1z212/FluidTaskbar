@@ -123,6 +123,8 @@ pub struct Part {
     pub face: Face,
     pub click: Option<Does>,
     pub right: Option<Does>,
+    /// The letter on the keyboard that clicks it, a small one.
+    pub letter: Option<char>,
     /// Which of the page's `views` it moves with.
     pub scrolls: Option<usize>,
     pub drag: Option<Grip>,
@@ -150,6 +152,7 @@ impl Part {
             face,
             click: None,
             right: None,
+            letter: None,
             scrolls: None,
             drag: None,
             carries: None,
@@ -169,6 +172,11 @@ impl Part {
 
     pub fn more(&mut self, what: impl Fn(&mut Content) -> Then + 'static) -> &mut Self {
         self.right = Some(Rc::new(what));
+        self
+    }
+
+    pub fn letter(&mut self, letter: Option<char>) -> &mut Self {
+        self.letter = letter;
         self
     }
 

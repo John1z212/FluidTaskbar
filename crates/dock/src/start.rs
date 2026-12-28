@@ -131,6 +131,8 @@ pub struct Start {
     pub user: String,
     pub can_rest: (bool, bool),
     pub over: Over,
+    /// Whether letters choose in the menu of the power button: it came from the one of Windows and X.
+    pub letters: bool,
     pub icons: HashMap<AppKey, SpriteKey>,
     asked: HashMap<SpriteKey, AppKey>,
     /// The size all icons were last got ready for.
@@ -360,7 +362,7 @@ impl Content {
     /// Lays this over the page, or takes it away if it is there already.
     pub fn lay_over(&mut self, over: Over) -> Then {
         let over = if self.start.over == over { Over::Nothing } else { over };
-        (self.start.over, self.panels.typed) = (over, true);
+        (self.start.over, self.start.letters, self.panels.typed) = (over, false, true);
         Then::Stay
     }
 

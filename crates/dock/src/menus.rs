@@ -93,6 +93,12 @@ impl Menu {
         self.words(words, PAD + 38.0, ROW, (13.0, 400, INK));
     }
 
+    /// The letter that clicks the last entry.
+    fn letter(&mut self, letter: char) {
+        let last = self.page.parts.iter_mut().rfind(|part| part.click.is_some());
+        last.into_iter().for_each(|part| part.letter = Some(letter));
+    }
+
     fn done(mut self) -> Page {
         self.page.size.1 += PAD;
         self.page
@@ -209,13 +215,13 @@ pub fn app_menu(app: &App, JumpList { files: recent, tasks }: &JumpList, asks_en
 /// What one window can do, as Windows has it behind the icon at its top.
 pub fn window_menu(app: &App, window: WindowId, offers: &[u32]) -> Page {
     let mut menu = Menu::new(ItemKey::App(app.key.clone()));
-    for (what, sign, words) in [
-        (SC_RESTORE, '\u{E923}', say("Khôi phục", "Restore")),
-        (SC_MOVE, '\u{E7C2}', say("Di chuyển", "Move")),
-        (SC_SIZE, '\u{E740}', say("Đổi cỡ", "Resize")),
-        (SC_MINIMIZE, '\u{E921}', say("Thu nhỏ", "Minimize")),
-        (SC_MAXIMIZE, '\u{E922}', say("Phóng to", "Maximize")),
-        (SC_CLOSE, '\u{E711}', say("Đóng", "Close")),
+    for (what, sign, words, letter) in [
+        (SC_RESTORE, '\u{E923}', say("Khôi phục", "Restore"), 'r'),
+        (SC_MOVE, '\u{E7C2}', say("Di chuyển", "Move"), 'm'),
+        (SC_SIZE, '\u{E740}', say("Đổi cỡ", "Resize"), 's'),
+        (SC_MINIMIZE, '\u{E921}', say("Thu nhỏ", "Minimize"), 'n'),
+        (SC_MAXIMIZE, '\u{E922}', say("Phóng to", "Maximize"), 'x'),
+        (SC_CLOSE, '\u{E711}', say("Đóng", "Close"), 'c'),
     ] {
         if !offers.contains(&what) {
             continue;
@@ -232,36 +238,39 @@ pub fn window_menu(app: &App, window: WindowId, offers: &[u32]) -> Page {
             }
             Then::Leave
         });
+        menu.letter(letter);
     }
     menu.done()
 }
 
-/// The menu that Windows has behind its Start button, and with Windows and X.
+/// The menu that Windows has behind its Start button, and with Windows and X. The letters are those
+/// of the English Windows: many know them by heart.
 pub fn tools_menu() -> Page {
     let mut menu = Menu::new(ItemKey::Start);
     let settings = [
-        ('\u{E71D}', say("Ứng dụng đã cài", "Installed apps"), "ms-settings:appsfeatures"),
-        ('\u{E945}', say("Nguồn và pin", "Power & battery"), "ms-settings:powersleep"),
-        ('\u{E839}', say("Kết nối mạng", "Network connections"), "ms-settings:network"),
-        ('\u{E770}', say("Hệ thống", "System"), "ms-settings:about"),
+        ('\u{E71D}', say("Ứng dụng đã cài", "Installed apps"), "ms-settings:appsfeatures", 'p'),
+        ('\u{E945}', say("Nguồn và pin", "Power & battery"), "ms-settings:powersleep", 'o'),
+        ('\u{E839}', say("Kết nối mạng", "Network connections"), "ms-settings:network", 'w'),
+        ('\u{E770}', say("Hệ thống", "System"), "ms-settings:about", 'y'),
     ];
     let tools = [
-        ('\u{E772}', say("Quản lý thiết bị", "Device Manager"), "devmgmt.msc"),
-        ('\u{EDA2}', say("Quản lý đĩa", "Disk Management"), "diskmgmt.msc"),
-        ('\u{E7F8}', say("Quản lý máy tính", "Computer Management"), "compmgmt.msc"),
-        ('\u{E7BA}', say("Trình xem sự kiện", "Event Viewer"), "eventvwr.msc"),
+        ('\u{E772}', say("Quản lý thiết bị", "Device Manager"), "devmgmt.msc", 'm'),
+        ('\u{EDA2}', say("Quản lý đĩa", "Disk Management"), "diskmgmt.msc", 'k'),
+        ('\u{E7F8}', say("Quản lý máy tính", "Computer Management"), "compmgmt.msc", 'g'),
+        ('\u{E7BA}', say("Trình xem sự kiện", "Event Viewer"), "eventvwr.msc", 'v'),
     ];
     let usual = [
-        ('\u{E9D9}', "Task Manager", "taskmgr.exe"),
-        ('\u{E713}', say("Cài đặt Windows", "Windows settings"), "ms-settings:"),
-        ('\u{EC50}', "File Explorer", "explorer.exe"),
+        ('\u{E9D9}', "Task Manager", "taskmgr.exe", 't'),
+        ('\u{E713}', say("Cài đặt Windows", "Windows settings"), "ms-settings:", 'n'),
+        ('\u{EC50}', "File Explorer", "explorer.exe", 'e'),
     ];
-    let open_all = |menu: &mut Menu, all: &[(char, &str, &'static str)]| {
-        for &(sign, words, what) in all {
+    let open_all = |menu: &mut Menu, all: &[(char, &str, &'static str, char)]| {
+        for &(sign, words, what, letter) in all {
             menu.row(sign, words, move |_| {
                 open(what, |_| {});
                 Then::Close
             });
+            menu.letter(letter);
         }
     };
     menu.row('\u{E7C4}', say("Mọi cửa sổ đang mở", "All open windows"), |_| {
@@ -282,10 +291,12 @@ pub fn tools_menu() -> Page {
         });
         Then::Close
     });
+    menu.letter('i');
     menu.row('\u{E7EF}', say("Terminal quyền quản trị", "Terminal (administrator)"), |_| {
         open_as_admin("wt.exe");
         Then::Close
     });
+    menu.letter('a');
     menu.line();
     open_all(&mut menu, &usual);
     menu.line();
@@ -293,15 +304,20 @@ pub fn tools_menu() -> Page {
         press_windows(Some(VK_R));
         Then::Close
     });
+    menu.letter('r');
     menu.row('\u{E7E8}', say("Tắt máy, đăng xuất", "Shut down or sign out"), |content| {
         content.panels.open = Some(Panel::Start);
         content.begin_start();
-        content.lay_over(Over::Powers)
+        let then = content.lay_over(Over::Powers);
+        content.start.letters = true;
+        then
     });
+    menu.letter('u');
     menu.row('\u{E8FC}', say("Hiện desktop", "Show desktop"), |_| {
         press_windows(Some(VK_D));
         Then::Close
     });
+    menu.letter('d');
     let (first, tall) = (menu.page.parts.len(), std::mem::replace(&mut menu.page.size.1, PAD));
     open_all(&mut menu, &settings);
     menu.line();

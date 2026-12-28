@@ -140,7 +140,9 @@ pub extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
             PanelNews::Key { key: VIRTUAL_KEY(wparam.0 as u16), ctrl: held(VK_CONTROL), shift: held(VK_SHIFT) }
         }
-        WM_CHAR => PanelNews::Letter(wparam.0 as u16),
+        WM_CHAR => PanelNews::Letter { unit: wparam.0 as u16, again: lparam.0 & 1 << 30 != 0 },
+        // Shift and F10, or the key for it. The right button never comes to this.
+        WM_CONTEXTMENU => PanelNews::Key { key: VK_APPS, ctrl: false, shift: false },
         WM_ACTIVATE if wparam.0 as u16 == 0 => PanelNews::Away,
         // SAFETY: Passes on exactly what Windows sent.
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

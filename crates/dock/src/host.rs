@@ -541,6 +541,11 @@ impl Host {
                     keys::heard();
                     self.click(&ItemKey::Start, Button::Left, Ask::Plain, 0.0, now)?;
                 }
+                KeySignal::With(VK_ESCAPE | VK_S | VK_Q, _) => {
+                    self.click(&ItemKey::Start, Button::Left, Ask::Plain, 0.0, now)?
+                }
+                KeySignal::With(VK_D | VK_N, _) => self.click(&ItemKey::Clock, Button::Left, Ask::Plain, 0.0, now)?,
+                KeySignal::With(VK_A, _) => self.quick()?,
                 KeySignal::With(VK_X, _) => self.click(&ItemKey::Start, Button::Right, Ask::Plain, 0.0, now)?,
                 KeySignal::With(VK_T, ask) => {
                     let step = if ask == Ask::New { VK_LEFT } else { VK_RIGHT };
@@ -954,6 +959,21 @@ impl Host {
         }
     }
 
+    /// The quick settings, wherever their widget is. Once more closes them.
+    fn quick(&mut self) -> Result<()> {
+        if self.content.panels.tray.is_some() {
+            self.stop_switch()?;
+        }
+        self.content.panels.stop_waiting();
+        let (panel, Some(bar)) = (Panel::Widget(Widget::Quick), &mut self.bar) else { return Ok(()) };
+        bar.wake();
+        self.todo.widgets = true;
+        if self.content.panels.open.as_ref() == Some(&panel) {
+            return bar.close_panel(&mut self.content, true);
+        }
+        bar.open_panel(&mut self.content, panel)
+    }
+
     /// The window of the bubble heard something.
     fn hear_panel(&mut self, news: PanelNews) -> Result<()> {
         if let (PanelNews::Pointer(at), Some(bar)) = (news, &mut self.bar) {
@@ -1167,8 +1187,8 @@ impl Host {
             }
         }
         let bar = !self.peek && self.bar.is_some();
-        keys::take(self.replace && bar && self.content.config.win_key == WinKeyFor::Dock);
         let (tests, free) = (self.args.test_windows.is_some(), !self.full && !self.unseen());
+        keys::take((self.replace || tests) && bar && self.content.config.win_key == WinKeyFor::Dock);
         let may = (self.replace || tests) && bar && free;
         let config = &self.content.config;
         keys::take_switch(may && config.alt_tab != AltTab::Windows, may && config.win_tab != WinTab::Windows);

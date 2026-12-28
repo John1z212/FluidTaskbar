@@ -119,8 +119,11 @@ pub enum PanelNews {
         ctrl: bool,
         shift: bool,
     },
-    /// A unit of a letter that was typed.
-    Letter(u16),
+    /// A unit of a letter that was typed. `again`: its key is held down.
+    Letter {
+        unit: u16,
+        again: bool,
+    },
     /// The keyboard belongs to another window now.
     Away,
 }
@@ -454,7 +457,14 @@ impl Content {
                 self.wants.frame = true;
                 bubble.let_go()
             }
-            PanelNews::Letter(unit) => {
+            PanelNews::Letter { again, .. } if again && self.panels.bubble.takes_letters() => None,
+            PanelNews::Letter { unit, .. }
+                if let Some(does) =
+                    char::from_u32(unit.into()).and_then(|letter| self.panels.bubble.letter(letter)) =>
+            {
+                Some(does)
+            }
+            PanelNews::Letter { unit, .. } => {
                 self.type_letter(unit);
                 None
             }
@@ -568,6 +578,7 @@ impl Content {
                 self.panels.wake_caret();
                 self.panels.typed = true;
             }
+            (VK_APPS, _) => return self.panels.bubble.menu_key(),
             _ => return self.panels.bubble.key(arrow(key, shift)?),
         }
         None
@@ -1363,6 +1374,37 @@ pub mod tests {
         content.lay_over(Over::Powers);
         write(&mut content, "a");
         assert!(content.start.over == Over::Nothing);
+    }
+
+    #[test]
+    fn letters_choose_in_the_menu_of_windows_and_x_down_to_turning_off() {
+        let (mut content, _) = content();
+        let show = |content: &mut Content, page: Page| {
+            content.panels.bubble.show(page, 0.0, 900.0, |_| None);
+            content.panels.bubble.choose_first();
+        };
+        let powers = |content: &Content| content.start_page(&mut |text, _, _| text.len() as f32);
+        let letters = |page: &Page| page.parts.iter().filter_map(|part| part.letter).collect::<String>();
+        let mut all: Vec<_> = letters(&tools_menu()).chars().collect();
+        all.sort_unstable();
+        assert_eq!(all.iter().collect::<String>(), "adegikmnoprtuvwy", "each of them once");
+        content.panels.open = Some(Panel::Tools);
+        show(&mut content, tools_menu());
+        assert!(content.panels.bubble.letter('ư').is_some() && content.panels.bubble.letter('z').is_none());
+        // The key that is held down goes no further by itself.
+        assert!(content.hear_panel(PanelNews::Letter { unit: u16::from(b'u'), again: true }).is_none());
+        let does = content.hear_panel(PanelNews::Letter { unit: u16::from(b'U'), again: false }).unwrap();
+        assert!(does(&mut content) == Then::Stay && content.is_start_open() && content.start.over == Over::Powers);
+        let page = powers(&content);
+        let down = page.parts.iter().find(|part| part.letter == Some('u')).unwrap();
+        assert_eq!(down.id, id(("power", '\u{E7E8}')));
+        show(&mut content, page);
+        assert!(content.hear_panel(PanelNews::Letter { unit: u16::from(b'u'), again: true }).is_none());
+        assert!(content.hear_panel(PanelNews::Letter { unit: u16::from(b'u'), again: false }).is_some());
+        // Out of the button of Start they are for the search.
+        content.begin_start();
+        content.lay_over(Over::Powers);
+        assert_eq!(letters(&powers(&content)), "");
     }
 
     #[test]

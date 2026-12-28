@@ -394,22 +394,24 @@ impl<'a> Sheet<'a> {
         const AROUND: f32 = 6.0;
         let (sleep, hibernate) = self.content.start.can_rest;
         let all = [
-            (say("Đăng xuất", "Sign out"), '\u{F3B1}', Power::SignOut, true),
-            (say("Khóa máy", "Lock"), '\u{E72E}', Power::Lock, true),
-            (say("Ngủ đông", "Hibernate"), '\u{E823}', Power::Hibernate, hibernate),
-            (say("Ngủ", "Sleep"), '\u{E708}', Power::Sleep, sleep),
-            (say("Khởi động lại", "Restart"), '\u{E777}', Power::Restart, true),
-            (say("Tắt máy", "Shut down"), '\u{E7E8}', Power::ShutDown, true),
+            (say("Đăng xuất", "Sign out"), '\u{F3B1}', Power::SignOut, true, Some('i')),
+            (say("Khóa máy", "Lock"), '\u{E72E}', Power::Lock, true, None),
+            (say("Ngủ đông", "Hibernate"), '\u{E823}', Power::Hibernate, hibernate, Some('h')),
+            (say("Ngủ", "Sleep"), '\u{E708}', Power::Sleep, sleep, Some('s')),
+            (say("Khởi động lại", "Restart"), '\u{E777}', Power::Restart, true, Some('r')),
+            (say("Tắt máy", "Shut down"), '\u{E7E8}', Power::ShutDown, true, Some('u')),
         ];
-        let all: Vec<_> = all.into_iter().filter(|(.., can)| *can).collect();
+        let all: Vec<_> = all.into_iter().filter(|(.., can, _)| *can).collect();
         let (l, b) = (R - WIDE, 462.0);
         let t = b - 2.0 * AROUND - all.len() as f32 * TALL;
         self.cover("powers", [l, t, R, b], POWER);
-        let page = &mut self.page;
-        for (n, (name, sign, what, _)) in all.into_iter().enumerate() {
+        let (letters, page) = (self.content.start.letters, &mut self.page);
+        for (n, (name, sign, what, _, letter)) in all.into_iter().enumerate() {
             let t = t + AROUND + n as f32 * TALL;
             let (b, l) = (t + TALL, l + AROUND);
-            page.put(("power", sign), [l, t, R - AROUND, b], Face::Area).does(move |_| turn_off(what));
+            page.put(("power", sign), [l, t, R - AROUND, b], Face::Area)
+                .does(move |_| turn_off(what))
+                .letter(letter.filter(|_| letters));
             page.put(("power sign", sign), [l + 8.0, t, l + 28.0, b], act(sign));
             page.put(("power name", sign), [l + 40.0, t, R - 12.0, b], text(name, 13.0, 400, INK, 136.0, Align::Left));
         }
