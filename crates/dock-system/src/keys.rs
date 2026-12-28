@@ -59,6 +59,8 @@ thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
 
+/// Whether keys may have come up where nobody here heard of it.
+static MISSED: AtomicBool = AtomicBool::new(false);
 /// Whether the dock answers the Windows key now.
 static TAKEN: AtomicBool = AtomicBool::new(false);
 /// Whether the arrows walk along the dock now.
@@ -94,6 +96,21 @@ pub fn walk(on: bool) {
 pub fn take_switch(turns: bool, all: bool) {
     SWITCHES.store(turns, Relaxed);
     SPREADS.store(all, Relaxed);
+}
+
+/// A program with more rights was in front, and the keys that came up there were not heard.
+pub fn missed() {
+    MISSED.store(true, Relaxed);
+}
+
+/// Forgets the keys that are down for the dock alone. Windows never heard of those, so it cannot be asked.
+fn forget_kept() {
+    WATCH.with_borrow_mut(|watch| {
+        if let Some(Watch { tab, win, .. }) = watch {
+            tab.forget();
+            win.taken = None;
+        }
+    });
 }
 
 fn going() -> Going {
@@ -275,6 +292,9 @@ unsafe extern "system" fn switch_due(_: HWND, _: u32, timer: usize, _: u32) {
 
 /// Follows all keys. Returns whether this key is for the dock and not for Windows.
 fn keep(key: VIRTUAL_KEY, down: bool) -> bool {
+    if MISSED.swap(false, Relaxed) {
+        forget_kept();
+    }
     if keep_tab(key, down) {
         return true;
     }
@@ -297,10 +317,7 @@ fn keep(key: VIRTUAL_KEY, down: bool) -> bool {
     let (heard, held) = WATCH.with_borrow_mut(|watch| {
         let Some(Watch { win, .. }) = watch else { return (Heard::Nothing, false) };
         win.alone &= !click || down;
-        // Ctrl may have come up on the screen of Ctrl+Alt+Del, where nobody here hears of it.
-        if key == VK_ESCAPE && !is_down(VK_CONTROL) {
-            win.others &= !(0b111 << 3);
-        }
+        win.mind(is_down);
         (win.seen(key, down), down && win.taken == Some(key))
     });
     if !TAKEN.load(Relaxed) {
@@ -335,7 +352,7 @@ unsafe extern "system" fn answer_due(_: HWND, _: u32, timer: usize, _: u32) {
 }
 
 unsafe extern "system" fn switched(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
-    WATCH.with_borrow_mut(|watch| watch.iter_mut().for_each(|watch| watch.tab.forget()));
+    forget_kept();
     tell(KeySignal::Desktop);
 }
 
@@ -402,6 +419,18 @@ fn is_windows(key: VIRTUAL_KEY) -> bool {
 }
 
 impl WinKey {
+    /// Forgets the held keys that came up unheard, on the lock screen or over a program with more
+    /// rights: every letter typed after that would be one pressed with Windows. Windows itself
+    /// knows better, and has not counted the key that comes now yet.
+    fn mind(&mut self, is_down: impl Fn(VIRTUAL_KEY) -> bool) {
+        self.down = self.down.filter(|key| is_down(*key));
+        for (bit, key) in MODIFIERS.into_iter().enumerate() {
+            if self.others & 1 << bit != 0 && !is_down(key) {
+                self.others &= !(1 << bit);
+            }
+        }
+    }
+
     fn seen(&mut self, key: VIRTUAL_KEY, down: bool) -> Heard {
         if let Some(bit) = MODIFIERS.iter().position(|other| *other == key) {
             self.others = self.others & !(1 << bit) | u16::from(down) << bit;
@@ -464,6 +493,23 @@ mod tests {
         waiting.told(2000);
         waiting.told(2300);
         assert!(waiting.is_over(2390));
+    }
+
+    #[test]
+    fn a_key_that_came_up_unheard_is_not_held() {
+        let mut win = WinKey::default();
+        // Windows and L: it comes up on the lock screen.
+        win.seen(VK_LWIN, true);
+        win.seen(VK_L, true);
+        win.seen(VK_LSHIFT, true);
+        win.mind(|key| key == VK_LWIN);
+        assert_eq!(win.seen(VK_A, true), Heard::With(VK_A, Ask::Plain), "Windows is still down, Shift is not");
+        win.mind(|_| false);
+        assert_eq!(win.seen(VK_S, true), Heard::Nothing, "only a letter");
+        win.mind(|_| false);
+        win.seen(VK_LWIN, true);
+        win.mind(|key| key == VK_LWIN);
+        assert_eq!(win.seen(VK_LWIN, false), Heard::Alone, "and the next press counts");
     }
 
     #[test]

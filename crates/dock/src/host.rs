@@ -451,6 +451,14 @@ impl Host {
         if self.bar.take().is_some() && self.built.elapsed() > LASTED {
             self.failures = 0;
         }
+        // Or the keys would go on belonging to windows that nobody sees.
+        if let Err(e) = self.stop_switch() {
+            log!("dock: Alt+Tab did not end well: {e}");
+        }
+        self.stage.stop();
+        if self.content.panels.open == Some(Panel::Switch) {
+            self.content.panels.close();
+        }
         let wait = backoff(self.failures);
         log!("dock: the glass failed, trying again in {} ms: {e}", wait.as_millis());
         self.failures += 1;
@@ -1065,7 +1073,9 @@ impl Host {
             }
             Signal::Front(id) => {
                 self.walk(None, now);
-                self.outranked = front_outranks();
+                if replace(&mut self.outranked, front_outranks()) {
+                    keys::missed();
+                }
                 self.full_screen.front(id, fills_screen(id));
                 self.todo.read |= self.content.came_to_front(id);
             }
@@ -1186,6 +1196,8 @@ impl Host {
                 self.stop_switch()?;
             }
         }
+        // Before the keys: it tells whether an app has the whole screen.
+        self.make_room(todo.cover, now)?;
         let bar = !self.peek && self.bar.is_some();
         let (tests, free) = (self.args.test_windows.is_some(), !self.full && !self.unseen());
         keys::take((self.replace || tests) && bar && self.content.config.win_key == WinKeyFor::Dock);
@@ -1197,7 +1209,6 @@ impl Host {
         if swipes != replace(&mut self.swipes, swipes) {
             self.swipe.iter().for_each(|swipe| swipe.give(swipes));
         }
-        self.make_room(todo.cover, now)?;
         if todo.moved {
             // Everything may lie elsewhere now.
             self.flights.stop();
@@ -1378,7 +1389,8 @@ impl Host {
         let config = &self.content.config;
         let (dodges, hides) = (config.maximized == Maximized::Dodge, config.options[Toggle::HideFull]);
         let full = self.full_screen.is_on(self.content.front);
-        let begins = full && !replace(&mut self.full, full);
+        // Noted also when it ends, or the keys would stay with Windows.
+        let begins = !replace(&mut self.full, full) && full;
         // Away from windows every look is for this.
         if cover || looked && (!self.dodge.is_covered() || now - self.checked >= COVER) {
             self.checked = now;
