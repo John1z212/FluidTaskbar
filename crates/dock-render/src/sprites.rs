@@ -16,7 +16,7 @@ use windows::{
 use crate::{
     shelves::{STEP, Shelves, Spot},
     surface::{Pen, Reads, code},
-    text::{Laid, TextBlock, TextLine, Writer},
+    text::{INK, Laid, TextBlock, TextLine, Writer},
 };
 
 /// Names a picture.
@@ -151,6 +151,8 @@ pub struct Sprites {
     sheets: Vec<Sheet>,
     next_sheet: u32,
     writer: Writer,
+    /// What stands in for `INK`.
+    ink: [f32; 3],
     batch: Vec<Instance>,
     /// How many of the batch are drawn in one go, and with which sheet.
     runs: Vec<(u32, Option<u32>)>,
@@ -193,6 +195,7 @@ impl Sprites {
                 sheets: Vec::new(),
                 next_sheet: 0,
                 writer: Writer::new()?,
+                ink: [INK[0], INK[1], INK[2]],
                 batch: Vec::with_capacity(MOST),
                 runs: Vec::new(),
             })
@@ -225,6 +228,11 @@ impl Sprites {
         replace(&mut self.writer.font, font.clone()) != *font
     }
 
+    /// What is written in `INK`, however faint, has this colour from now on.
+    pub fn set_ink(&mut self, ink: [f32; 3]) {
+        self.ink = ink;
+    }
+
     /// Whether the font of the dock was not there and is now.
     pub fn font_came(&self) -> bool {
         self.writer.font_came()
@@ -242,6 +250,17 @@ impl Sprites {
 
     /// The picture of a text and its size in pixels. It is drawn once it shows.
     pub fn text(&mut self, block: &TextBlock, scale: f32) -> Result<(SpriteKey, (f32, f32))> {
+        let ([r, g, b], mut inked) = (self.ink, None);
+        if self.ink != INK[..3] {
+            let block = inked.insert(block.clone());
+            let lines = block.lines.iter_mut().map(|line| &mut line.colour);
+            lines.chain(block.sign.as_mut().map(|(_, colour)| colour)).for_each(|colour| {
+                if colour[..3] == INK[..3] {
+                    *colour = [r, g, b, colour[3]];
+                }
+            });
+        }
+        let block = inked.as_ref().unwrap_or(block);
         let bits = |colour: [f32; 4]| colour.map(f32::to_bits);
         let mut hasher = DefaultHasher::new();
         for line in &block.lines {
@@ -502,6 +521,27 @@ mod tests {
         let line = TextLine { text: text.into(), size: 12.0, weight: 400, colour: [1.0; 4], symbol: false };
         let block = TextBlock { lines: vec![line], align: Align::Left, ..Default::default() };
         sprites.text(&block, 1.0).unwrap().0
+    }
+
+    #[test]
+    fn letters_take_the_colour_of_the_user_and_those_with_one_of_their_own_keep_it() {
+        let mut sprites = Sprites::new(&device()).unwrap();
+        let key = |sprites: &mut Sprites, colour| {
+            let line = TextLine { text: "14:20".into(), size: 12.0, weight: 400, colour, symbol: false };
+            let sign = TextBlock { sign: Some((dock_core::signs::Sign::Tiles, colour)), ..Default::default() };
+            let text = TextBlock { lines: vec![line], ..Default::default() };
+            [text, sign].map(|block| sprites.text(&block, 1.0).unwrap().0)
+        };
+        let (soft, own) = ([INK[0], INK[1], INK[2], 0.5], [0.9, 0.7, 0.4, 1.0]);
+        let before = [INK, soft, own].map(|colour| key(&mut sprites, colour));
+        sprites.set_ink([1.0, 0.5, 0.7]);
+        let after = [INK, soft, own].map(|colour| key(&mut sprites, colour));
+        assert!((0..2).all(|n| before[0][n] != after[0][n] && before[1][n] != after[1][n]));
+        assert_eq!(before[2], after[2]);
+        // It is the same as if it had been asked for in that colour.
+        assert_eq!(after[1], key(&mut sprites, [1.0, 0.5, 0.7, 0.5]));
+        sprites.set_ink([INK[0], INK[1], INK[2]]);
+        assert_eq!(before[0], key(&mut sprites, INK));
     }
 
     #[test]

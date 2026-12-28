@@ -8,12 +8,11 @@ use windows::{Win32::Graphics::Direct3D11::ID3D11ShaderResourceView, core::Resul
 use crate::{
     sprites::{Look, Quad, SpriteKey, Sprites},
     surface::onto,
-    text::{Align, TextBlock, TextLine},
+    text::{Align, INK, TextBlock, TextLine},
 };
 
 const ICON: f32 = 17.0;
 const LETTERS: f32 = 12.5;
-const WHITE: [f32; 4] = [0.957, 0.973, 0.969, 1.0];
 /// Longer titles end in an ellipsis.
 const LONGEST: f32 = 300.0;
 /// So many below each other, and the space between them in pixels, for the smaller levels.
@@ -56,7 +55,7 @@ impl Names {
                 put(Look::Icon(key), x, (icon, icon));
                 x += icon + gap;
             }
-            let line = TextLine { text: name.title.clone(), size: LETTERS, weight: 500, colour: WHITE, symbol: false };
+            let line = TextLine { text: name.title.clone(), size: LETTERS, weight: 500, colour: INK, symbol: false };
             let block =
                 TextBlock { lines: vec![line], align: Align::Left, widest: Some(LONGEST), ..Default::default() };
             let (key, size) = sprites.text(&block, scale)?;

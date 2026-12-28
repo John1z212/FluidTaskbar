@@ -250,6 +250,7 @@ impl Bar {
         let glass = Glass::new(&device, windows.0, layout.view.t - layout.window.t, size(layout.view))?;
         let mut sprites = Sprites::new(&device)?;
         sprites.set_font(&content.config.options.font);
+        sprites.set_ink(content.config.options.skin.ink.ink());
         content.forget_pictures();
         let width = content.arrange(&mut sprites, size(layout.monitor), layout.scale)?;
         let layout = layout.fitted(width);
@@ -442,6 +443,7 @@ impl Bar {
         if self.sprites.set_font(&options.font) {
             content.badges = Badges::default();
         }
+        self.sprites.set_ink(options.skin.ink.ink());
         let layout = Layout::new(self.monitor, self.replace, options)?.fitted(self.width);
         let frosted = (options[Slider::Frost], layout.scale);
         if frosted != replace(&mut self.frosted, frosted) {

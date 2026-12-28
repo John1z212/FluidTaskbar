@@ -106,11 +106,10 @@ impl Switch {
         self.windows.get(self.at).copied()
     }
 
-    /// One on. From the last one it goes on with the first, but not while the key is held:
-    /// there it stops.
-    pub fn step(&mut self, back: bool, again: bool) {
+    /// One on. From the last one it goes on with the first, unless it `stops` there.
+    pub fn step(&mut self, back: bool, stops: bool) {
         let count = self.windows.len().max(1);
-        self.at = match (back, again) {
+        self.at = match (back, stops) {
             (false, false) => (self.at + 1) % count,
             (true, false) => (self.at + count - 1) % count,
             (false, true) => (self.at + 1).min(count - 1),
@@ -324,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_goes_round_and_stops_at_the_end_while_held() {
+    fn a_step_goes_round_or_stops_at_the_end() {
         let mut switch = Switch::new(vec![1, 2, 3], Some(1), false).unwrap();
         switch.step(false, true);
         switch.step(false, true);

@@ -12,8 +12,9 @@ use dock_render::{Align, SpriteKey, TextBlock, TextLine};
 
 use crate::content::Content;
 
-pub const INK: [f32; 4] = [0.957, 0.973, 0.969, 1.0];
-pub const SOFT: [f32; 4] = [0.957, 0.973, 0.969, 0.77];
+pub use dock_render::INK;
+
+pub const SOFT: [f32; 4] = [INK[0], INK[1], INK[2], 0.77];
 pub const LINE: [f32; 4] = [1.0, 1.0, 1.0, 0.14];
 /// Letters on something bright.
 pub const DEEP: [f32; 4] = [0.04, 0.07, 0.07, 1.0];

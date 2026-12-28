@@ -144,6 +144,7 @@ enum Lacks {
 enum Part {
     Glass,
     Accent,
+    Ink,
 }
 
 /// A few words, whether they are chosen, and what chooses them.
@@ -289,9 +290,11 @@ impl Content {
         match part {
             Part::Glass => skin.paint(Paint::Own(colour)),
             Part::Accent => skin.accent = Paint::Own(colour),
+            Part::Ink => skin.ink = Paint::Own(colour),
         }
         self.settings.asks = false;
-        self.wants.look = true;
+        // To write every letter anew for each colour on the way is too much for the graphics card.
+        self.wants.look |= done || part != Part::Ink;
         self.wants.save |= done;
     }
 
@@ -419,7 +422,7 @@ impl Sheet<'_, '_> {
     fn look(&mut self) {
         self.looks();
         self.y += REST;
-        let Skin { tint, accent, .. } = self.content.config.options.skin;
+        let Skin { tint, accent, ink, .. } = self.content.config.options.skin;
         let all = known(Tint::ALL, Tint::name, tint, |config, tint| config.options.skin.paint(tint));
         let all = Tint::ALL.iter().map(|tint| seen(Paint::Known(*tint))).zip(all);
         self.colours(
@@ -431,6 +434,10 @@ impl Sheet<'_, '_> {
         let all = Accent::ALL.iter().map(|accent| *accent.data()).zip(all);
         let own = matches!(accent, Paint::Own(_));
         self.colours(say("Màu nhấn", "Accent color"), all, (Part::Accent, accent.rgba(), accent.mixed(), own));
+        let all = known(Accent::ALL, Accent::name, ink, |config, ink| config.options.skin.ink = ink);
+        let all = Accent::ALL.iter().map(|ink| *ink.data()).zip(all);
+        let ([r, g, b], own) = (ink.ink(), matches!(ink, Paint::Own(_)));
+        self.colours(say("Màu chữ", "Text color"), all, (Part::Ink, [r, g, b, 1.0], ink.mixed(), own));
         self.y += REST;
         self.slider(Slider::Stain);
         self.toggle(Toggle::Cover);
@@ -979,9 +986,9 @@ impl Sheet<'_, '_> {
                 self.put(part("sun"), around((l + wide * 0.62, t + 30.0), 32.0), block(16.0, warm));
                 let rim = [1.0, 1.0, 1.0, (0.45 * skin[Slider::Rim]).min(1.0)];
                 self.put(part("rim"), [l1, t1, r1, b1], block(radius, rim));
-                let ([r, g, b, a], over) =
-                    (stain(skin.tint.dye(), skin[Slider::Stain]), |own, dye, a| own + (dye - own) * a);
-                let [red, green, blue] = [over(red, r, a), over(green, g, a), over(blue, b, a)];
+                let (dye, over) = (stain(skin.tint.dye(), skin[Slider::Stain]), |own, dye, a| own + (dye - own) * a);
+                let [red, green, blue] =
+                    [over(red, dye[0], dye[3]), over(green, dye[1], dye[3]), over(blue, dye[2], dye[3])];
                 let glass = [red, green, blue, (skin[Slider::Depth] + 0.12).min(1.0)];
                 self.put(part("bar"), [l1 + 0.7, t1 + 0.7, r1 - 0.7, b1 - 0.7], block(radius - 0.7, glass));
                 let x = (l + r) / 2.0;

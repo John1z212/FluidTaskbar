@@ -11,7 +11,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::c_void,
     sync::mpsc::{Receiver, Sender, channel},
     thread::{self, JoinHandle},
@@ -57,6 +57,9 @@ const AGAIN: Duration = Duration::from_millis(150);
 /// Zalo at times closes its window for the next message and opens it again at once. Until this
 /// has passed nothing of the app counts as gone.
 const REOPENS: Duration = Duration::from_millis(400);
+/// An app that uses its window again may show it with the last message still in it. That one is
+/// only told again if nothing else has come for so long.
+const OLD_WORDS: Duration = Duration::from_millis(700);
 /// A hidden window of an app that cannot be read is given back after this.
 const UNREAD: Duration = Duration::from_millis(1000);
 /// While its program is busy that does not count, for so long. What has been read already stays.
@@ -258,9 +261,15 @@ unsafe extern "system" fn give_one_back(window: HWND, _: LPARAM) -> BOOL {
 }
 
 /// Hides what the chosen apps have ready for their next one, and gives back those of others.
-unsafe extern "system" fn prepare(window: HWND, _: LPARAM) -> BOOL {
+/// `ready` points to a `Vec<HWND>`, for those that are ready.
+unsafe extern "system" fn prepare(window: HWND, ready: LPARAM) -> BOOL {
     if !is_seen(window) {
-        hide(window, is_ours(window));
+        let ours = is_ours(window);
+        hide(window, ours);
+        if ours {
+            // SAFETY: The caller waits here and has nothing else use it.
+            unsafe { &mut *(ready.0 as *mut Vec<HWND>) }.push(window);
+        }
     } else if !is_chosen(window) {
         hide(window, false);
     }
@@ -396,6 +405,20 @@ impl Drop for Hook {
     }
 }
 
+/// Whether this is what stands there, read while the window goes: the name still there, the
+/// message gone.
+fn is_half(stands: Option<&Toast>, found: Option<&Toast>) -> bool {
+    stands
+        .zip(found)
+        .is_some_and(|(stands, found)| found.text.is_empty() && !stands.text.is_empty() && found.title == stands.title)
+}
+
+/// Whether a window that opens again has no new message yet. The name above may be new already,
+/// so only the message counts.
+fn is_old(old: &str, text: &str) -> bool {
+    text.is_empty() || text == old
+}
+
 /// A window with notifications in it.
 struct Open {
     window: isize,
@@ -407,14 +430,16 @@ struct Open {
     says: Option<Says>,
     toasts: Vec<Toast>,
     parts: Vec<IUIAutomationElement>,
+    /// The last message in it from the time before, until there is another.
+    old: Option<String>,
     /// Whether it is the frame for the notifications of Windows, with none in it.
     bare: bool,
 }
 
 impl Open {
-    fn new(window: isize, own: Option<(String, String)>) -> Self {
-        let now = Instant::now();
-        Self { window, came: now, since: now, own, says: None, toasts: Vec::new(), parts: Vec::new(), bare: false }
+    fn new(window: isize, own: Option<(String, String)>, old: Option<String>) -> Self {
+        let (now, toasts, parts) = (Instant::now(), Vec::new(), Vec::new());
+        Self { window, came: now, since: now, own, says: None, toasts, parts, old, bare: false }
     }
 
     /// Reads it anew. Returns whether it is worth another look.
@@ -442,6 +467,15 @@ impl Open {
             None => toasts(&parts),
             Some((exe, app)) => own(&parts, exe, app).into_iter().collect(),
         };
+        let half = self.own.is_some() && is_half(self.toasts.first(), found.first());
+        let old = self.old.as_ref().is_some_and(|old| found.first().is_some_and(|toast| is_old(old, &toast.text)));
+        if half || old && self.came.elapsed() < OLD_WORDS {
+            self.since = Instant::now();
+            return true;
+        }
+        if !found.is_empty() {
+            self.old = None;
+        }
         self.bare = self.own.is_none() && found.is_empty() && parts.iter().any(|part| part.id == FRAME);
         if self.own.is_some() {
             found.iter_mut().for_each(|toast| toast.key = self.key(toast.key));
@@ -562,6 +596,8 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
     let (mut open, mut told): (Vec<Open>, Vec<Toast>) = (Vec::new(), Vec::new());
     // Since when an app shows nothing any more of what it has told.
     let mut closed: Option<Instant> = None;
+    // The last message in each window of an app: it may be there still when that opens again.
+    let mut said: HashMap<isize, String> = HashMap::new();
     // The window of Windows that takes no new ones.
     let mut stuck: Option<isize> = None;
     // New windows, and those that may be of an app which the user does not know of yet.
@@ -592,9 +628,16 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
                 Ask::Apps(all) => {
                     APPS.set(all);
                     open.retain(|open| open.own.is_none() || is_chosen(hwnd(open.window)));
-                    // SAFETY: Goes through the windows on the desktop.
+                    let mut ready: Vec<HWND> = Vec::new();
+                    // SAFETY: Goes through the windows on the desktop, and is done with `ready` then.
                     unsafe {
-                        let _ = EnumWindows(Some(prepare), LPARAM(0));
+                        let _ = EnumWindows(Some(prepare), LPARAM(&raw mut ready as isize));
+                    }
+                    for window in ready.into_iter().filter(|window| answers(*window)) {
+                        let parts = reader.read(window).unwrap_or_default().into_iter().map(|(part, _)| part);
+                        if let Some(last) = own(&parts.collect::<Vec<_>>(), "", &name_of(None, &exe_of(window))) {
+                            said.insert(window.0 as isize, last.text);
+                        }
                     }
                 }
                 Ask::Press(key, what) => {
@@ -614,13 +657,17 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
             }
             match change {
                 Change::Windows => {
-                    open.push(Open::new(window, None));
+                    open.push(Open::new(window, None, None));
                 }
                 Change::New => new.push((window, Instant::now())),
                 Change::Gone => {
                     // One of a chosen app stays as it is, for the next one in it.
                     if !is_chosen(hwnd(window)) {
                         hide(hwnd(window), false);
+                    }
+                    // SAFETY: A plain question.
+                    if !unsafe { IsWindow(Some(hwnd(window))) }.as_bool() {
+                        said.remove(&window);
                     }
                     new.retain(|(known, _)| *known != window);
                     if let Some(at) = passing.iter().position(|(known, ..)| *known == window) {
@@ -652,7 +699,7 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
             if chosen {
                 hide(at, true);
                 let own = Some((exe.clone(), name_of(None, &exe)));
-                open.push(Open::new(window, own));
+                open.push(Open::new(window, own, said.get(&window).cloned()));
             } else if !is_known(&name) {
                 passing.retain(|(known, ..)| *known != window);
                 passing.push((window, since, name));
@@ -668,12 +715,18 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
                     on(Heard::Stuck(true));
                 }
             }
+            if let (Some(_), Some(toast)) = (&open.own, open.toasts.first())
+                && !toast.text.is_empty()
+            {
+                said.insert(open.window, toast.text.clone());
+            }
             stays
         });
         let mut now: Vec<Toast> = open.iter().flat_map(|open| open.toasts.iter().cloned()).collect();
         let is_closed = |toast: &&Toast| !toast.exe.is_empty() && now.iter().all(|now| now.exe != toast.exe);
         let left: Vec<Toast> = told.iter().filter(is_closed).cloned().collect();
-        if left.is_empty() || closed.is_some_and(|since| since.elapsed() >= REOPENS) {
+        let waits = open.iter().any(|open| open.old.is_some());
+        if left.is_empty() || !waits && closed.is_some_and(|since| since.elapsed() >= REOPENS) {
             closed = None;
         } else {
             closed.get_or_insert_with(Instant::now);
@@ -753,6 +806,16 @@ fn key_of(numbers: *mut SAFEARRAY) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_read_while_it_goes_has_no_new_message() {
+        let toast = |title: &str, text: &str| Toast { title: title.into(), text: text.into(), ..Default::default() };
+        let (whole, half) = (toast("Mai", "one"), toast("Mai", ""));
+        assert!(is_half(Some(&whole), Some(&half)));
+        assert!(!is_half(Some(&whole), Some(&toast("Mai", "two"))) && !is_half(Some(&whole), Some(&toast("An", ""))));
+        assert!(!is_half(None, Some(&half)) && !is_half(Some(&whole), None) && !is_half(Some(&half), Some(&half)));
+        assert!(is_old("one", "one") && is_old("one", "") && !is_old("one", "two"));
+    }
 
     #[test]
     fn a_window_that_grows_beyond_the_screen_is_still_a_notification_of_a_chosen_app() {

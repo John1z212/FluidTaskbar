@@ -1749,6 +1749,18 @@ pub mod tests {
     }
 
     #[test]
+    fn every_look_has_its_mark_in_the_middle_of_its_picture() {
+        let (mut content, _) = content();
+        content.open_settings();
+        let page = content.settings_page(&mut wide);
+        let middle = |what: &str, n: usize| {
+            let part = page.parts.iter().find(|part| part.id == id(("look", what, n))).unwrap();
+            (part.rect[0] + part.rect[2]) / 2.0
+        };
+        assert!((0..5).all(|n| (middle("mark", n) - middle("sky", n)).abs() < 0.1));
+    }
+
+    #[test]
     fn a_colour_is_mixed_by_dragging() {
         use dock_core::{mix::Colour, options::Paint};
         let (mut content, _) = content();
@@ -1777,6 +1789,17 @@ pub mod tests {
         let field = part(&content, id("field of colours")).slide.unwrap();
         (field.sets)(&mut content, [0.0, 0.5], true);
         assert!(matches!(content.config.options.skin.tint, Paint::Own(_)));
+        // And so are the letters.
+        let accent = content.config.options.skin.accent;
+        part(&content, id(("own colour area", "Màu chữ"))).click.unwrap()(&mut content);
+        let field = part(&content, id("field of colours")).slide.unwrap();
+        content.wants.look = false;
+        (field.sets)(&mut content, [0.5, 0.0], false);
+        assert!(!content.wants.look, "letters wait until it is let go of");
+        (field.sets)(&mut content, [0.0, 0.0], true);
+        assert!(content.wants.look);
+        assert_eq!(content.config.options.skin.ink, Paint::Own(Colour([1023; 3])));
+        assert_eq!(content.config.options.skin.accent, accent);
     }
 
     #[test]

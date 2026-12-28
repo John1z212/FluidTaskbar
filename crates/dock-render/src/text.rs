@@ -20,6 +20,9 @@ use windows_numerics::Vector2;
 
 use crate::fonts::{Face, Fonts};
 
+/// The colour of letters and signs. `Sprites::set_ink` puts that of the user in its place.
+pub const INK: [f32; 4] = [0.957, 0.973, 0.969, 1.0];
+
 /// One line in one look.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextLine {

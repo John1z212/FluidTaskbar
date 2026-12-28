@@ -210,6 +210,8 @@ pub enum Paint<T> {
 const CHOSEN: f32 = 0.6;
 /// The brightest glass there can be. The letters on it are white.
 const BRIGHTEST: f32 = 0.6;
+/// The darkest letters there can be, or nobody could read the settings to change them back.
+const DARKEST: f32 = 0.45;
 
 impl Paint<Tint> {
     /// What colours the glass. Most of what can be mixed is dark: there the eye tells the most
@@ -263,6 +265,14 @@ impl Paint<Accent> {
         let [r, g, b] = self.mixed();
         [r, g, b, 1.0]
     }
+
+    /// As the colour of letters: what is too dark for them is mixed with white.
+    pub fn ink(self) -> [f32; 3] {
+        let [r, g, b] = self.mixed();
+        let bright = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let white = ((DARKEST - bright) / (1.0 - bright)).max(0.0);
+        if white == 0.0 { [r, g, b] } else { [r, g, b].map(|part| part + (1.0 - part) * white) }
+    }
 }
 
 impl Default for Paint<Accent> {
@@ -277,6 +287,8 @@ pub struct Skin {
     numbers: [f32; LOOKS],
     pub tint: Paint<Tint>,
     pub accent: Paint<Accent>,
+    /// The colour of letters and signs.
+    pub ink: Paint<Accent>,
 }
 
 /// `options[Slider::Size]` and `options[Toggle::Wide]` are what is set.
@@ -330,14 +342,15 @@ impl Skin {
     }
 
     const fn of(numbers: [f32; LOOKS], tint: Tint, accent: Accent) -> Self {
-        Self { numbers, tint: Paint::Known(tint), accent: Paint::Known(accent) }
+        Self { numbers, tint: Paint::Known(tint), accent: Paint::Known(accent), ink: Paint::Known(Accent::White) }
     }
 
     fn read(from: &Reader, own: &Object) -> Self {
         Self {
             numbers: std::array::from_fn(|n| Slider::ALL[n].read_from(from, own)),
-            tint: paint(from, own, "tint", Tint::read),
-            accent: paint(from, own, "accent", Accent::read),
+            tint: paint(from, own, "tint", Tint::read, Tint::default()),
+            accent: paint(from, own, "accent", Accent::read, Accent::default()),
+            ink: paint(from, own, "ink", Accent::read, Accent::White),
         }
     }
 
@@ -345,12 +358,13 @@ impl Skin {
         Slider::ALL.iter().zip(self.numbers).for_each(|(slider, value)| slider.write_to(own, value));
         own.insert("tint".into(), write_paint(self.tint, Tint::key));
         own.insert("accent".into(), write_paint(self.accent, Accent::key));
+        own.insert("ink".into(), write_paint(self.ink, Accent::key));
     }
 }
 
-fn paint<T: Default>(from: &Reader, own: &Object, key: &str, known: fn(&Value) -> Option<T>) -> Paint<T> {
+fn paint<T>(from: &Reader, own: &Object, key: &str, known: fn(&Value) -> Option<T>, usual: T) -> Paint<T> {
     let read = |value: &Value| known(value).map(Paint::Known).or_else(|| Colour::read(value).map(Paint::Own));
-    from.get(own, key, read).unwrap_or(Paint::Known(T::default()))
+    from.get(own, key, read).unwrap_or(Paint::Known(usual))
 }
 
 fn write_paint<T>(paint: Paint<T>, key: fn(T) -> &'static str) -> Value {
@@ -524,6 +538,7 @@ mod tests {
         Toggle::ALL.iter().copied().for_each(|toggle| options[toggle] ^= true);
         (options.font, options.marks, options.behind) = (Usual::Cascadia.into(), Marks::Dot, Behind::Saving);
         (options.skin.tint, options.skin.accent) = (Paint::Known(Tint::Wine), Paint::Own(Colour([1, 700, 1023])));
+        options.skin.ink = Paint::Own(Colour([1023, 512, 3]));
         assert_eq!(read(&written(&options, "{}")), (options, false));
     }
 
@@ -566,6 +581,21 @@ mod tests {
             assert_eq!((options.skin[Slider::Frost], options.skin[Slider::Rim]), (0.22, 0.5), "{bad}");
         }
         assert_eq!(read(r#"{"options":5,"look":[],"my_look":"x"}"#), (Options::default(), true));
+    }
+
+    #[test]
+    fn letters_are_white_until_someone_wants_another_colour_and_never_too_dark() {
+        // As written by a version that knew nothing of it.
+        let (old, broken) = read(r#"{"look":{"accent":"pink"},"my_look":{"accent":"sky"}}"#);
+        let white = Paint::Known(Accent::White);
+        assert_eq!((old.skin.ink, old.mine.unwrap().ink, broken), (white, white, false));
+        assert!(Accent::ALL.iter().all(|known| Paint::Known(*known).ink() == Paint::Known(*known).mixed()));
+        for dark in [[0; 3], [0, 0, 1023], [300, 0, 0]] {
+            let [r, g, b] = Paint::<Accent>::Own(Colour(dark)).ink();
+            assert!((0.2126 * r + 0.7152 * g + 0.0722 * b - DARKEST).abs() < 1e-3, "{dark:?}");
+        }
+        let [r, _, b] = Paint::<Accent>::Own(Colour([0, 0, 1023])).ink();
+        assert!(b == 1.0 && r < 0.6, "it is still blue");
     }
 
     #[test]

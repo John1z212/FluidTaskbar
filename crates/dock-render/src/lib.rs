@@ -22,5 +22,5 @@ pub use fonts::{Family, families};
 pub use glass::{Drawn, Glass, GlassParams, MARGIN, MELT, UNCUT, reach_of};
 pub use names::{Name, Names};
 pub use sprites::{Look, Quad, SpriteKey, Sprites};
-pub use text::{Align, TextBlock, TextLine};
+pub use text::{Align, INK, TextBlock, TextLine};
 pub use veil::Film;

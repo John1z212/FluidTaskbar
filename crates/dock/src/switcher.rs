@@ -149,7 +149,8 @@ impl Tray {
     pub fn turn(&mut self, turn: Turn, beside: impl FnOnce(Way) -> Option<WindowId>) {
         let (first, most) = (self.sheet().shown.start, self.most);
         match turn {
-            Turn::On { back, again } => self.switch.step(back, again),
+            // Held down, Alt+Tab goes round and round. Win+Tab stops at the end, as that of Windows.
+            Turn::On { back, again } => self.switch.step(back, again && self.shows_all()),
             Turn::Page { back } => self.switch.turn_page(back, false, most),
             // They go around, and the chosen one is in the middle: one after the other.
             Turn::Toward(way) if self.show == Show::All(WinTab::Planets) => self.switch.step(goes_back(way), false),
@@ -823,6 +824,20 @@ fn shade(pane: &Pane, dark: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_held_down_goes_round_with_alt_and_stops_with_windows() {
+        let ends = |show, back| {
+            let mut tray = Tray::new(Switch::all(vec![1, 2, 3]), show, None);
+            [(); 4].map(|()| {
+                tray.turn(Turn::On { back, again: true }, |_| None);
+                tray.switch.chosen().unwrap()
+            })
+        };
+        let (turns, all) = (Show::Turns(AltTab::Waves), Show::All(WinTab::Desk));
+        assert_eq!((ends(turns, false), ends(turns, true)), ([2, 3, 1, 2], [3, 2, 1, 3]));
+        assert_eq!((ends(all, false), ends(all, true)), ([2, 3, 3, 3], [1, 1, 1, 1]));
+    }
 
     #[test]
     fn only_the_picture_the_pointer_is_on_can_be_closed() {
