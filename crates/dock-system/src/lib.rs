@@ -1,6 +1,7 @@
 //! Everything the dock asks of Windows.
 
 pub mod actions;
+mod alt_tab;
 pub mod autostart;
 pub mod below;
 pub mod bluetooth;
@@ -10,6 +11,7 @@ pub mod capture;
 pub mod claude_use;
 pub mod clipboard;
 pub mod com;
+pub mod desktops;
 pub mod drop;
 pub mod everything;
 pub mod explorer;
@@ -39,6 +41,7 @@ pub mod start_apps;
 pub mod state;
 pub mod stock;
 pub mod strays;
+pub mod swipe;
 pub mod taskbar;
 pub mod thumbnails;
 pub mod toasts;

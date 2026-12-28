@@ -9,10 +9,12 @@ use windows::{
 };
 
 /// Every file, and what begins in it.
-const FILES: [(&str, &[PCSTR]); 3] = [
+const FILES: [(&str, &[PCSTR]); 5] = [
     ("glass", &[s!("cover"), s!("copy"), s!("blur"), s!("glass")]),
     ("sprites", &[s!("sprite_corner"), s!("sprite")]),
     ("flight", &[s!("drop_corner"), s!("drop"), s!("cloth_corner"), s!("cloth")]),
+    ("cards", &[s!("card_corner"), s!("card")]),
+    ("scenery", &[s!("paint_corner"), s!("paint")]),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

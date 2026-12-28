@@ -1,6 +1,10 @@
 //! Live pictures of other windows, drawn by Windows itself.
 
-use std::{collections::HashMap, ffi::c_void, mem::size_of};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    mem::{replace, size_of},
+};
 
 use dock_core::{WindowId, geometry::Rect};
 use windows::{
@@ -8,8 +12,8 @@ use windows::{
         Foundation::{HWND, RECT, SIZE},
         Graphics::{
             Dwm::{
-                DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
-                DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+                DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+                DWM_TNP_VISIBLE, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
                 DwmUpdateThumbnailProperties,
             },
             Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
@@ -27,7 +31,26 @@ use crate::{actions::is_minimised, window_list::hwnd};
 pub struct Place {
     pub window: WindowId,
     pub rect: Rect,
+    /// Only what is in here can be seen of it.
+    pub cut: Rect,
     pub alpha: f32,
+}
+
+impl Place {
+    /// All of it can be seen.
+    pub fn whole(window: WindowId, rect: Rect) -> Self {
+        Self { window, rect, cut: rect, alpha: 1.0 }
+    }
+
+    /// The part of a picture of this size that can be seen, and where.
+    fn seen(&self, size: SIZE) -> (RECT, RECT) {
+        let (all, seen) = (self.rect, self.rect.within(self.cut));
+        let share = |at: i32, from: i32, long: i32, of: i32| (at - from) * of / long.max(1);
+        let across = |x| share(x, all.l, all.width(), size.cx);
+        let down = |y| share(y, all.t, all.height(), size.cy);
+        let rect = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        (rect(across(seen.l), down(seen.t), across(seen.r), down(seen.b)), rect(seen.l, seen.t, seen.r, seen.b))
+    }
 }
 
 /// Whether Windows has only a small stand-in for a window that was minimised since it began.
@@ -65,15 +88,15 @@ pub fn give_back() {
     preview(false, 0, HWND::default());
 }
 
-/// What Windows draws of another window.
-pub struct Picture(isize);
+/// What Windows draws of another window, and whether only a part of it is shown.
+pub struct Picture(isize, bool);
 
 impl Picture {
     /// `host` is the window it will be drawn over. While Windows still shows how `window` is
     /// minimised, this takes until that is over: up to a quarter of a second.
     pub fn new(host: WindowId, window: WindowId) -> Option<Self> {
         // SAFETY: Fails if either window is gone.
-        unsafe { DwmRegisterThumbnail(hwnd(host), hwnd(window)) }.ok().map(Self)
+        unsafe { DwmRegisterThumbnail(hwnd(host), hwnd(window)) }.ok().map(|id| Self(id, false))
     }
 }
 
@@ -139,13 +162,22 @@ impl Thumbnails {
     }
 
     /// Shows this one, too.
-    pub fn put(&mut self, picture: Picture, place: Place) {
-        let Rect { l, t, r, b } = place.rect;
+    pub fn put(&mut self, mut picture: Picture, place: Place) {
+        let there = place.rect.intersects(place.cut);
+        let was = replace(&mut picture.1, there && place.rect.within(place.cut) != place.rect);
+        // SAFETY: A live picture.
+        let size = (was || picture.1).then(|| unsafe { DwmQueryThumbnailSourceSize(picture.0) }.ok()).flatten();
+        let (from, to) = place.seen(size.unwrap_or_default());
+        let mut flags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
+        if size.is_some() {
+            flags |= DWM_TNP_RECTSOURCE;
+        }
         let about = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
-            rcDestination: RECT { left: l, top: t, right: r, bottom: b },
+            dwFlags: flags,
+            rcDestination: to,
+            rcSource: from,
             opacity: (place.alpha.clamp(0.0, 1.0) * 255.0) as u8,
-            fVisible: true.into(),
+            fVisible: there.into(),
             ..Default::default()
         };
         // SAFETY: A live picture and valid properties.
@@ -164,6 +196,17 @@ impl Drop for Thumbnails {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
+
+    #[test]
+    fn a_picture_that_is_cut_is_not_squeezed() {
+        let rect = Rect { l: 100, t: 0, r: 300, b: 100 };
+        let place = Place { cut: Rect { l: 150, t: -50, r: 900, b: 60 }, ..Place::whole(1, rect) };
+        let (from, to) = place.seen(SIZE { cx: 800, cy: 400 });
+        assert_eq!((from.left, from.top, from.right, from.bottom), (200, 0, 800, 240));
+        assert_eq!((to.left, to.top, to.right, to.bottom), (150, 0, 300, 60));
+        let (from, _) = Place::whole(1, rect).seen(SIZE { cx: 800, cy: 400 });
+        assert_eq!((from.left, from.top, from.right, from.bottom), (0, 0, 800, 400));
+    }
 
     /// A window that is minimised from the start or a moment later, and never takes the keyboard.
     fn minimised(size: (i32, i32), later: bool) -> HWND {

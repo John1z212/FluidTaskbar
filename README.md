@@ -47,10 +47,25 @@ When nothing moves, the dock draws nothing.
 | Graphics card per frame (95th percentile) | 0.9 ms |
 | Memory of the main process, glass from the wallpaper | about 80 MB |
 | Memory of the main process, live glass | 85 to 145 MB, up to 160 MB with Start open |
+| Memory of the main process, twelve full-screen windows in Alt+Tab or Win+Tab | 150 to 235 MB for that moment |
 | Memory of the helper that looks at the screen | about 80 MB |
 | Size of the program | 4.7 MB |
 
 <sub>Core Ultra 7 255H with Intel Arc 140T, 3200 × 2000 at 175 %. The two frame times are from the settings page while it moves. A smaller screen needs less memory.</sub>
+
+## Alt+Tab and Win+Tab, in 27 ways
+
+<p align="center"><img src="docs/images/alt-tab.webp" alt="Six of the styles for Alt+Tab: from the dock, fan, cover flow, Ferris wheel, clock face, black hole"></p>
+
+Your windows fan out, turn on a ring, float as drops, ride a Ferris wheel or swirl into a black hole, and the one you choose flies to its place. Fourteen styles for <kbd>Alt</kbd> + <kbd>Tab</kbd>, thirteen for <kbd>Win</kbd> + <kbd>Tab</kbd>, or keep those of Windows.
+
+- Every window carries its icon and name. Point at one and a cross appears to close it.
+- A quick <kbd>Alt</kbd> + <kbd>Tab</kbd> switches at once; no style makes you wait.
+- <kbd>Win</kbd> + <kbd>Tab</kbd> brings your virtual desktops along: go to one, add one, close one.
+- Swiping up the touchpad opens it, too, with three or four fingers, as Windows is set.
+- In the settings each style plays when you point at it, and costs nothing when you do not.
+
+<p align="center"><img src="docs/images/win-tab.webp" alt="Six of the styles for Win+Tab: from its icon, leaning table, water, sky lanterns, planets, fisheye"></p>
 
 ## 39 widgets, only the ones you want
 
@@ -82,7 +97,8 @@ Put them on the dock, keep them in the drawer, or switch them off.
 | Icons and text | Icon size and spacing, any font of the computer, marks of open apps, names, badges, previews |
 | Widgets | Each of the 39 on the dock, in the drawer, or off; drag to sort them into left, middle and right |
 | Motion | Four hover effects, four minimize effects, speed, bounce, less motion |
-| System | Start with Windows, language (English or Vietnamese), what the Windows key opens, search with Everything |
+| Alt+Tab, Win+Tab | One of 14 styles for the first and of 13 for the second, or those of Windows |
+| System | Start with Windows, language (English or Vietnamese), what the Windows key opens, search with Everything, folders that must not be found |
 
 </details>
 
@@ -103,6 +119,8 @@ Put them on the dock, keep them in the drawer, or switch them off.
 |---|---|
 | <kbd>Win</kbd> | Opens Start of the dock, or Windows Start if you prefer that |
 | <kbd>Win</kbd> + <kbd>1</kbd> … <kbd>0</kbd> | Opens or switches to that app on the dock |
+| <kbd>Alt</kbd> + <kbd>Tab</kbd> | Goes from window to window. <kbd>Shift</kbd> goes back, <kbd>Delete</kbd> closes one, <kbd>Esc</kbd> leaves all as it was |
+| <kbd>Win</kbd> + <kbd>Tab</kbd>, or swipe up the touchpad | Shows all windows and virtual desktops |
 | Click an app | Opens it, brings it to the front, or minimizes it |
 | <kbd>Shift</kbd> + click, or middle click | Opens one more window |
 | <kbd>Ctrl</kbd> + click | Goes through its windows, one after the other |
@@ -118,6 +136,7 @@ Put them on the dock, keep them in the drawer, or switch them off.
 - If it fails three times in ten minutes, the watcher stops trying and leaves you the Windows taskbar.
 - <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> brings the taskbar back at any time.
 - No system file is changed, and nothing is injected into Explorer.
+- While it runs, the dock has the touchpad press <kbd>Win</kbd> + <kbd>Tab</kbd> when you swipe up, so the settings of Windows show "Custom" there. Your own choice comes back when the dock ends, even if it crashes.
 
 ## Privacy
 

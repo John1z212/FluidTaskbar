@@ -4,19 +4,22 @@
 use std::{hash::Hash, mem::replace, rc::Rc};
 
 use dock_core::{
-    config::{Config, Hover, Maximized, WinKeyFor},
+    config::{AltTab, Config, Hover, Maximized, WinKeyFor, WinTab},
     find::{plain, rank},
     flight::Style,
     mix::{Colour, FULL, Mix},
     options::{Accent, Behind, Font, Marks, Options, Paint, Preset, Skin, Slider, Tint, Toggle, Usual},
     says,
+    scenery::Show,
     speech::{Speech, say, speak, told},
     stain::stain,
     widgets::{Detail, Place, Widget},
     zones::{Block, Way},
 };
 use dock_render::{Align, Family, families};
-use dock_system::{actions::open, autostart::Autostart, com::aside, home::data_dir, log};
+use dock_system::{
+    actions::open, autostart::Autostart, com::aside, files::pick_folder, home::data_dir, log, swipe::has_touchpad,
+};
 
 use crate::{
     content::Content,
@@ -54,15 +57,17 @@ pub enum Tab {
     Dock,
     Icons,
     Widgets,
+    Switch,
     Motion,
     System,
 }
 
-const TABS: [(Tab, (&str, &str), char); 6] = [
+const TABS: [(Tab, (&str, &str), char); 7] = [
     (Tab::Look, ("Giao diện", "Look"), '\u{E790}'),
     (Tab::Dock, ("Dock", "Dock"), '\u{E90E}'),
     (Tab::Icons, ("Icon và chữ", "Icons & text"), '\u{E8A9}'),
     (Tab::Widgets, ("Tiện ích", "Widgets"), '\u{ECAA}'),
+    (Tab::Switch, ("Alt+Tab, Win+Tab", "Alt+Tab, Win+Tab"), '\u{E7C4}'),
     (Tab::Motion, ("Chuyển động", "Motion"), '\u{E916}'),
     (Tab::System, ("Hệ thống", "System"), '\u{E770}'),
 ];
@@ -114,6 +119,8 @@ pub struct Settings {
     pub asks: bool,
     /// Whether it shows what few people need.
     deep: bool,
+    /// Whether it says which folders are hidden.
+    tells: bool,
     /// Which colour is being mixed, and how: a grey keeps its hue that way.
     mixes: Option<(Part, Mix)>,
     /// Whether the dock starts with Windows. `None` if that cannot be told.
@@ -250,6 +257,20 @@ impl Content {
         Then::Stay
     }
 
+    /// Asks for a folder nothing is to be found in, and comes back here with it.
+    fn hide_folder(&mut self) -> Then {
+        self.settings.asks = false;
+        pick_folder(say("Chọn folder không cho tìm thấy", "Choose a folder to keep out of search"), |folder| {
+            later(move |content| {
+                if folder.is_some_and(|folder| content.config.hidden.add(&folder.to_string_lossy())) {
+                    content.wants.save = true;
+                }
+                content.wants.settings = Some(Tab::System);
+            });
+        });
+        Then::Close
+    }
+
     fn start_with_windows(&mut self, on: bool) {
         self.settings.asks = false;
         if let Some(entry) = Autostart::new() {
@@ -306,6 +327,7 @@ impl Content {
             Tab::Icons if self.settings.lists => sheet.fonts(),
             Tab::Icons => sheet.icons(),
             Tab::Widgets => sheet.widgets(),
+            Tab::Switch => sheet.switching(),
             Tab::Motion => sheet.motion(),
             Tab::System => sheet.system(),
         }
@@ -363,8 +385,8 @@ impl Sheet<'_, '_> {
                 self.put("tab here", [l, t, r, b], block(9.0, self.accent(0.24)));
             }
             if here && !self.content.settings.lists {
-                let title = text(name, 19.0, 600, INK, 150.0, Align::Left);
-                self.put(("title", tab), [L, PAD, L + 120.0, HEAD - 6.0], title);
+                let title = text(name, 19.0, 600, INK, 206.0, Align::Left);
+                self.put(("title", tab), [L, PAD, L + 206.0, HEAD - 6.0], title);
             }
             self.area(("tab", tab), [l, t, r, b], Rc::new(move |content| content.go_to(tab, content.settings.group)));
             self.put(("tab sign", tab), [l + 10.0, t, l + 28.0, b], symbol(sign, 14.0, INK));
@@ -684,6 +706,78 @@ impl Sheet<'_, '_> {
         self.y += PILL + 10.0;
     }
 
+    /// How Alt+Tab and Win+Tab show the windows, each way as a small screen that plays it.
+    fn switching(&mut self) {
+        let (now, all) = (self.content.config.alt_tab, self.content.config.win_tab);
+        self.head(say("Alt+Tab", "Alt+Tab"));
+        let set_turns = |way| set(move |config| config.alt_tab = way);
+        self.samples(AltTab::ALL, now, AltTab::name, Show::Turns, set_turns);
+        if now == AltTab::Windows {
+            self.note(say("Alt+Tab như Windows vẫn làm.", "Alt+Tab as Windows does it."));
+        } else {
+            self.note(say(
+                "Giữ Alt, bấm Tab để đi tới, Shift+Tab để lùi. Thả Alt là mở, Esc là thôi.",
+                "Hold Alt and press Tab to go on, Shift+Tab to go back. Let go to open, Esc to cancel.",
+            ));
+            self.note(say(
+                "Trong game toàn màn hình, Alt+Tab vẫn là của Windows.",
+                "In a full-screen game Alt+Tab stays with Windows.",
+            ));
+        }
+        self.y += REST;
+        self.head(say("Win+Tab", "Win+Tab"));
+        let set_all = |way| set(move |config| config.win_tab = way);
+        self.samples(WinTab::ALL, all, WinTab::name, Show::All, set_all);
+        if all == WinTab::Windows {
+            self.note(say("Win+Tab như Windows vẫn làm.", "Win+Tab as Windows does it."));
+        } else {
+            self.note(say(
+                "Bấm vào cửa sổ để mở, bấm X để đóng, Esc là thôi.",
+                "Click a window to open it, its X to close it, Esc to cancel.",
+            ));
+            if has_touchpad() {
+                self.note(say(
+                    "Vuốt lên trên touchpad cũng mở, với số ngón bạn đặt trong Windows.",
+                    "Swiping up the touchpad opens it too, with as many fingers as Windows is set to.",
+                ));
+            }
+        }
+    }
+
+    fn head(&mut self, words: &str) {
+        self.put(("head", words), [L, self.y, R, self.y + 24.0], text(words, 13.0, 600, INK, R - L, Align::Left));
+        self.y += 30.0;
+    }
+
+    fn samples<T: Copy + PartialEq>(
+        &mut self,
+        ways: &[T],
+        now: T,
+        name: fn(T) -> &'static str,
+        show: fn(T) -> Show,
+        set: impl Fn(T) -> Does,
+    ) {
+        const GAP: f32 = 12.0;
+        const TILE: f32 = 104.0;
+        let wide = (R - L - 2.0 * GAP) / 3.0;
+        for (n, way) in ways.iter().copied().enumerate() {
+            let (l, t) = (L + (n % 3) as f32 * (wide + GAP), self.y + (n / 3) as f32 * (TILE + 34.0));
+            let (r, b, part, on) = (l + wide, t + TILE, |what| ("way", what, show(way)), way == now);
+            if on {
+                // It goes over from one to the next.
+                let kind = matches!(show(way), Show::All(_));
+                self.put(("way on", kind), [l - 2.5, t - 2.5, r + 2.5, b + 2.5], block(14.5, INK));
+            }
+            self.put(part("sky"), [l, t, r, b], block(12.0, [0.13, 0.25, 0.35, 1.0]));
+            self.put(part("sample"), [l + 1.0, t + 1.0, r - 1.0, b - 1.0], Face::Sample(show(way)));
+            let (weight, ink) = if on { (600, INK) } else { (400, SOFT) };
+            let says = text(name(way), 12.5, weight, ink, wide, Align::Middle);
+            self.put(part("name"), [l, b + 5.0, r, b + 25.0], says);
+            self.area(part("area"), [l - 4.0, t - 4.0, r + 4.0, b + 26.0], set(way));
+        }
+        self.y += ways.len().div_ceil(3) as f32 * (TILE + 34.0) + 4.0;
+    }
+
     fn motion(&mut self) {
         let config = &self.content.config;
         self.pick(
@@ -726,6 +820,8 @@ impl Sheet<'_, '_> {
         self.toggle(Toggle::Banners);
         self.toggle(Toggle::Everything);
         self.y += REST;
+        self.hidden();
+        self.y += REST;
         if state.asks {
             self.button(
                 '\u{E7BA}',
@@ -756,6 +852,58 @@ impl Sheet<'_, '_> {
             "Ctrl+Alt+Shift+R trả lại taskbar gốc bất cứ lúc nào.",
             "Ctrl+Alt+Shift+R brings back the Windows taskbar at any time.",
         ));
+    }
+
+    /// The folders nothing is found in, and a button for one more. Only how many there are
+    /// is seen until the user asks: what they are is nobody's business who looks at the screen.
+    fn hidden(&mut self) {
+        self.button(
+            '\u{E8F4}',
+            say("Thêm folder không cho tìm thấy", "Add a folder to keep out of search"),
+            Rc::new(Content::hide_folder),
+        );
+        let (all, tells) = (self.content.config.hidden.list(), self.content.settings.tells);
+        if all.is_empty() {
+            return;
+        }
+        let says = match all.len() {
+            1 => say("Đang ẩn 1 folder", "1 folder hidden").into(),
+            many => says!("Đang ẩn {} folder", "{} folders hidden", many),
+        };
+        let shows = |content: &mut Content| {
+            content.settings.asks = false;
+            content.settings.tells ^= true;
+            Then::Stay
+        };
+        self.button(if tells { '\u{E70E}' } else { '\u{E70D}' }, &says, Rc::new(shows));
+        if !tells {
+            return;
+        }
+        let parts = |folder: &str| {
+            let mut parts = folder.rsplit('\\').map(String::from);
+            (parts.next().unwrap_or_default(), parts.next().unwrap_or_default())
+        };
+        for folder in all {
+            let (y, b, one) = (self.y, self.y + ROW, folder.clone());
+            let (name, above) = parts(folder);
+            // Two of the same name are told apart by what they are in.
+            let twice = all.iter().filter(|other| parts(other).0.to_lowercase() == name.to_lowercase()).count() > 1;
+            let name = if twice { format!("{name} ({above})") } else { name };
+            let long = R - 34.0 - L - 56.0;
+            self.put(("folder sign", folder), [L + 30.0, y, L + 48.0, b], symbol('\u{E8B7}', 14.0, SOFT));
+            self.put(
+                ("folder", folder),
+                [L + 56.0, y, L + 56.0 + long, b],
+                text(name, 13.0, 400, INK, long, Align::Left),
+            );
+            self.put(("folder cross", folder), [R - 24.0, y, R, b], symbol('\u{E711}', 10.0, SOFT));
+            self.area(
+                ("folder out", folder),
+                [R - 30.0, y + 2.0, R + 6.0, b - 2.0],
+                set(move |config| config.hidden.remove(&one)),
+            );
+            self.y = b;
+        }
     }
 
     /// What few people ever need.

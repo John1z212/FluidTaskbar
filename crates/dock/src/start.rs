@@ -22,7 +22,7 @@ use dock_system::{
     actions::{let_others_front, open_as_admin, run, show_in_folder},
     com::aside,
     everything::{self, Alone, Got, Hit},
-    file_search::{Answer, FileSearch},
+    file_search::{Answer, FileSearch, Look},
     files::{recycle, rename},
     icons::{Icon, Order},
     log,
@@ -310,7 +310,8 @@ impl Content {
         self.start.over = Over::Nothing;
         self.panels.wake_caret();
         let options = &self.config.options;
-        let (start, everything) = (&mut self.start, options[Toggle::Everything].then_some(options[Toggle::Home]));
+        let everything = options[Toggle::Everything].then_some(options[Toggle::Home]);
+        let (start, hidden) = (&mut self.start, &self.config.hidden);
         (start.serial, start.run) = (start.serial.wrapping_add(1), false);
         if !start.is_finding() {
             // The way back leads there.
@@ -323,7 +324,9 @@ impl Content {
             let search = FileSearch::new(FILES, |answer| tell_start(StartNews::Files(answer)));
             start.search = search.inspect_err(|e| log!("start: files cannot be looked for: {e}")).ok();
         }
-        start.search.iter().for_each(|search| search.ask(start.serial, start.field.text(), everything));
+        start.search.iter().for_each(|search| {
+            search.ask(start.serial, start.field.text(), Look { everything, hidden: hidden.clone() });
+        });
     }
 
     /// Installs Everything, or starts it if it is there.

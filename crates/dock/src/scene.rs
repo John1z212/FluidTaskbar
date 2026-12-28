@@ -546,6 +546,16 @@ impl Scene {
         [l - grown, y, r + grown, y + (HEIGHT * self.scale).round()]
     }
 
+    /// The middle and half the width of the widest piece of the bar, and how far it has sunk, at
+    /// 96 dpi.
+    pub fn widest(&self) -> (f32, f32, f32) {
+        let (pieces, count) = self.pieces(false);
+        let whole = self.bar();
+        let widest = pieces[..count].iter().max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])));
+        let [l, r] = widest.filter(|_| count > 1).copied().unwrap_or([whole[0], whole[2]]);
+        ((l + r) / 2.0 / self.scale, (r - l) / 2.0 / self.scale, self.rise.x)
+    }
+
     /// The pieces of the bar from left to right, as they are now or at rest, and how many. In
     /// pixels from the middle.
     pub fn pieces(&self, rest: bool) -> ([[f32; 2]; 3], usize) {

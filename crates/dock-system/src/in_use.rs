@@ -1,23 +1,19 @@
 //! Which apps use the camera or the microphone now, as Windows writes it down for its own
 //! settings.
 
-use std::{ffi::c_void, time::Duration};
+use std::time::Duration;
 
 use windows::{
-    Win32::{
-        Foundation::HANDLE,
-        System::{
-            Registry::*,
-            SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64},
-            Threading::{CreateEventW, INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEDEFAULT},
-        },
+    Win32::System::{
+        Registry::*,
+        SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64},
     },
-    core::{HSTRING, Owned, PCWSTR, PWSTR, Result, w},
+    core::{HSTRING, Owned, PCWSTR, PWSTR, w},
 };
 
 use crate::{
     programs::{any_runs, app_name, name_of},
-    watch::{Again, Watch},
+    watch::{Watch, Written},
 };
 
 const STORE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore");
@@ -31,56 +27,16 @@ pub struct InUse {
     pub mic: Vec<String>,
 }
 
-pub struct Store {
-    key: Owned<HKEY>,
-    /// Set when something was written there, and what waits for that.
-    changed: Owned<HANDLE>,
-    wait: HANDLE,
-    /// What the wait calls. Freed once nothing waits.
-    again: *mut Again<Store>,
-}
+pub struct Store(Written<Self>);
 
 pub fn watch_in_use(on: impl Fn(InUse) + Send + 'static) -> Watch<Store> {
-    Watch::new("in use", SETTLED, Store::new, Store::look, on)
-}
-
-unsafe extern "system" fn written(again: *mut c_void, _: bool) {
-    // SAFETY: Lives until the wait is over.
-    unsafe { &*again.cast::<Again<Store>>() }.look();
+    Watch::new("in use", SETTLED, |again| Written::new(STORE, again).map(Store), Store::look, on)
 }
 
 impl Store {
-    fn new(again: &Again<Store>) -> Result<Self> {
-        let mut key = HKEY::default();
-        // SAFETY: Valid outputs; `Owned` closes both. What the wait is given is freed in `drop`.
-        unsafe {
-            RegOpenKeyExW(HKEY_CURRENT_USER, STORE, None, KEY_READ | KEY_NOTIFY, &mut key).ok()?;
-            let changed = Owned::new(CreateEventW(None, false, false, None)?);
-            let again = Box::into_raw(Box::new(again.clone()));
-            let mut store = Self { key: Owned::new(key), changed, wait: HANDLE::default(), again };
-            let (event, how) = (*store.changed, WT_EXECUTEDEFAULT);
-            RegisterWaitForSingleObject(&mut store.wait, event, Some(written), Some(again.cast()), INFINITE, how)?;
-            Ok(store)
-        }
-    }
-
     fn look(&mut self) -> InUse {
-        let what = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
-        // SAFETY: Live handles. Asked before looking, so that nothing is missed in between.
-        let _ = unsafe { RegNotifyChangeKeyValue(*self.key, true, what, Some(*self.changed), true) };
-        InUse { camera: users(*self.key, "webcam"), mic: users(*self.key, "microphone") }
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        // SAFETY: Waits for calls that are under way; after that nobody has `again` any more.
-        unsafe {
-            if !self.wait.is_invalid() {
-                let _ = UnregisterWaitEx(self.wait, Some(HANDLE(-1_isize as *mut _)));
-            }
-            drop(Box::from_raw(self.again));
-        }
+        self.0.ask();
+        InUse { camera: users(self.0.key(), "webcam"), mic: users(self.0.key(), "microphone") }
     }
 }
 

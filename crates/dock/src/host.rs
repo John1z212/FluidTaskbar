@@ -10,21 +10,24 @@ use std::{
 use dock_core::{
     WindowId,
     apps::{Apps, Ask},
-    config::{Config, Maximized, WinKeyFor},
+    config::{AltTab, Config, Maximized, WinKeyFor, WinTab},
     dodge::{Dodge, FullScreen, Pointer, covers, pointer},
     flight::Style,
-    geometry::HEIGHT,
+    geometry::{HEIGHT, Rect},
     options::{Behind, Slider, Toggle},
     retry::{backoff, is_hopeless},
     row::ItemKey,
     speech::speak,
+    switch::Turn,
     tray::Click,
     widgets::Widget,
 };
 use dock_system::{
+    actions::{close, is_minimised},
     autostart::Autostart,
     capture::CaptureEvent,
     com::aside,
+    desktops::wallpaper,
     explorer::{Bars, FreeSpace},
     guard,
     home::{data_dir, fetch_spare, keep_spare, own_name, taskbar_backup},
@@ -34,11 +37,13 @@ use dock_system::{
     plugged,
     start_apps::{AppsWatch, heard_change, watch_apps},
     state::on_battery,
+    swipe::{Touchpad, front_outranks, has_touchpad, watch_swipe},
     taskbar::Taskbar,
     thumbnails,
     toasts::{self, Heard},
     tray::Said,
-    window_list::{self, Signal, WindowWatch, exists, fills_screen, process_of, topmost},
+    watch::Watch,
+    window_list::{self, Signal, WindowWatch, exists, fills_screen, from_the_top, front, process_of, topmost},
 };
 use windows::{
     Win32::{
@@ -67,14 +72,16 @@ use crate::{
     bar::{Bar, Did},
     beat::Beat,
     content::{Content, START_TIME, windows_of},
+    deck::Table,
     flights::{Flights, Ground, plain},
     grip::Button,
     measure::Recorder,
-    news::{self, Due, Dues, News, tell},
-    page::{Does, Then},
+    news::{self, Due, Dues, News, OnCard, tell},
+    page::{Does, Then, id},
     panels::{Panel, PanelNews},
     sources::OWN,
     sources::later,
+    switcher::{AroundNow, Stage, TAP, Tray, goes_back},
 };
 
 /// Another bar at the edge of the screen changed, or the screen itself.
@@ -106,6 +113,10 @@ const LASTED: Duration = Duration::from_secs(10);
 const CALL: Duration = Duration::from_secs(8);
 /// Who walks along the dock with the keyboard has gone after this long without a key.
 const WALK: Duration = Duration::from_secs(8);
+/// How often to see whether Alt is still held while the tray is there.
+const HOLDS: Duration = Duration::from_millis(100);
+/// How often to see whether another bubble has gone, so that the tray can come.
+const CLEARS: Duration = Duration::from_millis(15);
 const GUARD_WAIT: Duration = Duration::from_secs(3);
 
 type Error = Box<dyn std::error::Error>;
@@ -238,8 +249,19 @@ struct Host {
     rests: bool,
     /// Whether nobody can see the dock.
     away: bool,
+    /// Windows as large as the screen fly over it.
+    sweeps: bool,
     /// Where the user is who walks along the dock with the keyboard.
     walks: Option<ItemKey>,
+    /// What there is to see of a change from window to window besides the tray.
+    stage: Stage,
+    /// The picture on the tray that a window flies out of, instead of its icon.
+    tile: Option<(WindowId, Rect)>,
+    /// Has the touchpad open what Win+Tab does, and whether it is to do so now.
+    swipe: Option<Watch<Touchpad>>,
+    swipes: bool,
+    /// Whether the program in front has more rights: the touchpad stays with Windows then.
+    outranked: bool,
 }
 
 impl Host {
@@ -291,7 +313,13 @@ impl Host {
             leaves: false,
             rests: false,
             away: false,
+            sweeps: false,
             walks: None,
+            stage: Stage::default(),
+            tile: None,
+            swipe: (replace && has_touchpad()).then(watch_swipe),
+            swipes: false,
+            outranked: front_outranks(),
             args,
         };
         if replace {
@@ -402,6 +430,7 @@ impl Host {
         match bar {
             Ok(mut bar) => {
                 bar.away(self.away);
+                bar.sweep(self.sweeps);
                 bar.vanish(self.rests, &mut self.content);
                 (self.bar, self.built) = (Some(bar), Instant::now());
                 self.keep_free();
@@ -424,7 +453,10 @@ impl Host {
 
     /// Sleeps until there is something to do. Returns whether it is time for the next frame.
     fn wait(&mut self) -> bool {
-        if self.flights.any() || !self.away && self.bar.as_ref().is_some_and(Bar::wants_frame) {
+        if self.flights.any()
+            || self.stage.moves()
+            || !self.away && self.bar.as_ref().is_some_and(|bar| bar.wants_frame() || bar.plays())
+        {
             self.beat.wait();
             return true;
         }
@@ -495,7 +527,10 @@ impl Host {
                 }
             }
             News::Key(signal) => match signal {
-                KeySignal::Desktop => self.bar.iter().for_each(Bar::retry_capture),
+                KeySignal::Desktop => {
+                    self.bar.iter().for_each(Bar::retry_capture);
+                    self.stop_switch()?;
+                }
                 KeySignal::Start => {
                     keys::heard();
                     self.click(&ItemKey::Start, Button::Left, Ask::Plain, 0.0, now)?;
@@ -519,6 +554,7 @@ impl Host {
                     }
                 }
                 KeySignal::Walk(step) => self.step(step, now)?,
+                KeySignal::Switch(turn) => self.switch(turn, now)?,
                 KeySignal::Tongue => self.content.shelf.look_at_tongue(),
             },
             News::Icon(name, icon) => {
@@ -554,6 +590,7 @@ impl Host {
             }
             // The next turn takes it.
             News::Picture => {}
+            News::Card(what, at) => return self.hear_card(what, at, now),
             News::Files { bar: on_bar, news } => {
                 if let Some((files, x)) = self.bar.as_mut().and_then(|bar| bar.hear_files(on_bar, news))
                     && self.content.leave_files(files, x)
@@ -594,6 +631,7 @@ impl Host {
                 log!("dock: Explorer started again");
                 self.check_taskbar();
                 self.space.iter().for_each(FreeSpace::renew);
+                self.swipe.iter().for_each(Watch::look);
             }
             News::Over => self.over = true,
         }
@@ -614,6 +652,226 @@ impl Host {
             bar.point_at(&self.content, to.as_ref());
         }
         self.walks = to;
+    }
+
+    /// Alt and Tab or Windows and Tab, and the keys that follow.
+    fn switch(&mut self, turn: Turn, now: Instant) -> Result<()> {
+        if let Turn::Begin { .. } | Turn::Spread = turn {
+            // Too late: Windows shows its own.
+            if !keys::heard_switch() {
+                return Ok(());
+            }
+            self.walk(None, now);
+            if let Some(bar) = self.bar.as_mut().filter(|_| self.content.panels.open.is_some()) {
+                bar.close_panel(&mut self.content, true)?;
+            }
+            // Windows tells who is in front only a moment later, and that is too late for
+            // somebody who presses the keys again and again.
+            if let Some(front) = self.flights.coming().or_else(front) {
+                self.content.came_to_front(front);
+            }
+            let only = self.args.test_windows;
+            let (there, wait) = if let Turn::Begin { back } = turn {
+                (self.content.begin_switch(back, only), TAP)
+            } else {
+                self.content.begin_spread(only);
+                (true, Duration::ZERO)
+            };
+            if there {
+                self.dues.set(Due::Tray, Some(now + wait));
+                if let Some(bar) = &self.bar {
+                    let (_, monitor, _) = bar.stands_at();
+                    self.stage.prepare(bar.device(), bar.lowest(), monitor);
+                }
+            } else {
+                keys::end_switch();
+            }
+            return Ok(());
+        }
+        match (turn, &mut self.content.panels.tray) {
+            (_, None) => {}
+            (Turn::Choose, _) => return self.end_switch(true),
+            (Turn::Cancel, _) => return self.end_switch(false),
+            (Turn::Close, Some(tray)) => tray.switch.chosen().into_iter().for_each(close),
+            (turn, Some(tray)) => {
+                let stage = &mut self.stage;
+                tray.turn(turn, |way| stage.deck().and_then(|deck| deck.beside(way)));
+                self.todo.page |= self.content.panels.open == Some(Panel::Switch);
+                // Who goes on wants to see where to.
+                self.dues.hurry(Due::Tray, Some(now));
+                let back = match turn {
+                    Turn::On { back, .. } | Turn::Page { back } => back,
+                    Turn::Toward(way) => goes_back(way),
+                    _ => false,
+                };
+                self.deal_page(if back { -1.0 } else { 1.0 })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Shows the tray, or sees whether it is still wanted.
+    fn hold_switch(&mut self, now: Instant) -> Result<()> {
+        let (Some(tray), Some(bar)) = (&mut self.content.panels.tray, &mut self.bar) else { return Ok(()) };
+        let (all, dark, cards) = (tray.shows_all(), tray.darkens(), !tray.is_tray());
+        match tray.look_around() {
+            AroundNow::Same => {}
+            AroundNow::Left => return self.stop_switch(),
+            AroundNow::Desktops => {
+                (self.todo.read, self.todo.page) = (true, true);
+                // The windows of the other one come a little later.
+                self.dues.set(Due::ReadAgain, Some(now + READ_AGAIN));
+            }
+        }
+        // The keys say when Alt comes up, but not while a program with more rights is in front.
+        let elsewhere = !bar.panel.hovered && self.stage.deck().is_none();
+        if !all && !keys::holds_alt() || keys::holds_button() && elsewhere {
+            return self.stop_switch();
+        }
+        let mut next = HOLDS;
+        if self.content.panels.open != Some(Panel::Switch) {
+            let bubble = &self.content.panels.bubble;
+            if bubble.is_on() && bubble.grown().is_none() {
+                next = CLEARS;
+            } else {
+                bar.open_panel(&mut self.content, Panel::Switch)?;
+                let (_, monitor, _) = bar.stands_at();
+                self.stage.darken(Some(dark), bar.device(), bar.lowest(), monitor);
+                if cards {
+                    self.deal(0.0);
+                }
+            }
+        }
+        self.dues.set(Due::Tray, Some(now + next));
+        Ok(())
+    }
+
+    /// Lays the cards out anew if others are to be seen now, which come from this side.
+    fn deal_page(&mut self, side: f32) -> Result<()> {
+        let (Some(tray), Some(bar), Some(deck)) = (&self.content.panels.tray, &mut self.bar, self.stage.deck()) else {
+            return Ok(());
+        };
+        if self.content.panels.open == Some(Panel::Switch) && !deck.has(&tray.switch.windows()[tray.sheet().shown]) {
+            // Reads how large they are.
+            bar.refresh_panel(&mut self.content)?;
+            self.deal(side);
+        }
+        Ok(())
+    }
+
+    /// Lays the windows out as cards, or anew if there are others now.
+    fn deal(&mut self, side: f32) {
+        let (Some(tray), Some(bar)) = (&self.content.panels.tray, &mut self.bar) else { return };
+        let (at, monitor, scale) = bar.stands_at();
+        let names = bar.names(&tray.names(&self.content), scale);
+        let root = |window: &WindowId| {
+            let [l, t, r, b] = bar.icon_at(&self.content, &self.content.item_of(*window)?, false)?.edges();
+            Some(((l + r) / 2.0, (t + b) / 2.0))
+        };
+        let table = Table {
+            device: bar.device(),
+            under: bar.lowest(),
+            // One row less than the screen: Windows would take it for a game.
+            place: Rect { b: monitor.b - 1, ..monitor },
+            room: Rect { b: at.t, ..monitor },
+            scale,
+            show: tray.show,
+            desktop: wallpaper(),
+            order: &from_the_top(&self.content.windows()),
+            roots: tray.switch.windows()[tray.sheet().shown].iter().map(root).collect(),
+            names,
+        };
+        self.stage.deal(table, tray, side);
+    }
+
+    /// The pointer moved or clicked there while the windows are cards in the air.
+    fn hear_card(&mut self, what: OnCard, at: (i32, i32), now: Instant) -> Result<()> {
+        if let OnCard::Wheel(far) = what {
+            let turn = self.content.panels.tray.as_mut().and_then(|tray| tray.wheel(far));
+            return turn.map_or(Ok(()), |turn| self.switch(turn, now));
+        }
+        let (Some(tray), Some(deck)) = (&mut self.content.panels.tray, self.stage.deck()) else { return Ok(()) };
+        let window = deck.window_at(at);
+        match (what, deck.crossed_at(at)) {
+            (OnCard::Wheel(_), _) => {}
+            (OnCard::Look, _) => {
+                let was = tray.switch.chosen();
+                if deck.look(at).is_some_and(|window| tray.switch.choose(window)) {
+                    self.todo.page |= tray.switch.chosen() != was;
+                }
+            }
+            (OnCard::Click, Some(window)) => close(window),
+            (OnCard::Close, _) => window.into_iter().for_each(close),
+            (OnCard::Click, None) => {
+                let there = window.is_some_and(|window| tray.switch.choose(window));
+                keys::end_switch();
+                return self.end_switch(there);
+            }
+        }
+        Ok(())
+    }
+
+    /// The tray goes although Alt may still be held.
+    fn stop_switch(&mut self) -> Result<()> {
+        keys::end_switch();
+        self.end_switch(false)
+    }
+
+    /// Whether nobody can see the screen. Otherwise the dock is at most out of the way.
+    fn unseen(&self) -> bool {
+        self.locked || self.screen_off
+    }
+
+    /// Goes to the window that is chosen, or to none.
+    fn end_switch(&mut self, choose: bool) -> Result<()> {
+        self.dues.set(Due::Tray, None);
+        let Some(tray) = self.content.panels.tray.take() else { return Ok(()) };
+        // There may be none on this desktop.
+        let (window, choose) = (tray.switch.chosen().unwrap_or(0), choose && tray.switch.chosen().is_some());
+        let coming = self.flights.coming();
+        let still = self.content.scene.calm || self.unseen();
+        let mut leaps = false;
+        if let Some(bar) = self.bar.as_mut().filter(|_| self.content.panels.open == Some(Panel::Switch)) {
+            let tile = bar.part_at(&self.content, id(("switch picture", window)));
+            bar.close_panel(&mut self.content, false)?;
+            let (_, monitor, _) = bar.stands_at();
+            self.stage.darken(None, bar.device(), bar.lowest(), monitor);
+            if let Some(deck) = self.stage.deck() {
+                let flies = choose && !still && deck.is_out();
+                let minimised = is_minimised(window);
+                self.tile = deck.place_of(window).filter(|_| flies && minimised).map(|tile| (window, tile));
+                let all = from_the_top(&self.content.windows());
+                self.stage.leave((flies && !minimised).then_some(window), &all, bar.lowest(), monitor);
+                leaps = true;
+            }
+            // Out of a tray that has hardly begun to grow nothing can be seen to fly.
+            let out = self.content.panels.bubble.grown().is_some_and(|grown| grown > 0.5);
+            if let Some(tile) = tile.filter(|_| choose && !still && out) {
+                if is_minimised(window) {
+                    self.tile = Some((window, tile));
+                } else if front() != Some(window) {
+                    self.content.panels.bubble.lift(id(("switch picture", window)));
+                    let all = self.content.windows();
+                    self.stage.leap(window, tile, &from_the_top(&all), bar.lowest(), monitor);
+                    leaps = true;
+                }
+            }
+        }
+        if choose {
+            // Whoever is that quick does not wait for the last one to arrive.
+            if !leaps {
+                self.stage.land();
+            }
+            self.content.used.came_to_front(window);
+            // One that is still on its way there goes back.
+            if let Some(other) = coming.filter(|other| *other != window) {
+                self.content.wishes.push((other, false));
+            }
+            if coming != Some(window) {
+                self.content.bring(window);
+            }
+        }
+        Ok(())
     }
 
     /// A key was pressed on the way.
@@ -639,6 +897,17 @@ impl Host {
 
     fn click(&mut self, key: &ItemKey, button: Button, ask: Ask, x: f32, now: Instant) -> Result<()> {
         self.content.panels.stop_waiting();
+        if let Some(tray) = self.content.panels.tray.as_mut().filter(|tray| tray.shows_all()) {
+            // The dock is there meanwhile: an app goes to its window among those that are shown.
+            let window = topmost(windows_of(&self.content.apps, key));
+            let there = window.is_some_and(|window| tray.switch.choose(window)) && ask == Ask::Plain;
+            keys::end_switch();
+            let goes = there && button == Button::Left;
+            self.end_switch(goes)?;
+            if goes {
+                return Ok(());
+            }
+        }
         let panel = match (button, key) {
             (Button::Right, ItemKey::Start) => Some(Panel::Tools),
             (Button::Right, ItemKey::App(app) | ItemKey::Window(app, _)) => {
@@ -723,6 +992,13 @@ impl Host {
             // The clock may count the seconds now.
             self.dues.set(Due::Clock, Some(now));
         }
+        if let Some(window) = wants.window
+            && let Some(tray) = &mut self.content.panels.tray
+        {
+            let there = tray.switch.choose(window);
+            keys::end_switch();
+            self.end_switch(there)?;
+        }
         if let Some(bar) = &mut self.bar {
             if wants.look {
                 bar.restyle(&mut self.content)?;
@@ -738,6 +1014,11 @@ impl Host {
         if wants.peek {
             self.peek(true, now);
         }
+        if let (Some(tab), Some(bar)) = (wants.settings, &mut self.bar) {
+            bar.open_panel(&mut self.content, Panel::Settings)?;
+            self.content.go_to(tab, 0);
+            bar.refresh_panel(&mut self.content)?;
+        }
         self.show_typed()
     }
 
@@ -747,13 +1028,17 @@ impl Host {
         match signal {
             // Nothing on the dock looks different.
             Signal::Moved => return,
-            Signal::Minimised(id) => return self.gone.push(id),
+            Signal::Minimised(id) => {
+                self.content.used.put_away(id);
+                return self.gone.push(id);
+            }
             Signal::Changed => {
                 self.todo.read = true;
                 self.dues.set(Due::ReadAgain, Some(now + READ_AGAIN));
             }
             Signal::Front(id) => {
                 self.walk(None, now);
+                self.outranked = front_outranks();
                 self.full_screen.front(id, fills_screen(id));
                 self.todo.read |= self.content.came_to_front(id);
             }
@@ -793,6 +1078,9 @@ impl Host {
             }
             self.content.fonts_changed();
             (self.todo.arrange, self.todo.page, self.todo.widgets) = (true, true, true);
+        }
+        if self.dues.take(Due::Tray, now) {
+            self.hold_switch(now)?;
         }
         if self.dues.take(Due::Walk, now) {
             self.walk(None, now);
@@ -857,14 +1145,48 @@ impl Host {
             self.content.set_marks();
             todo.arrange |= self.content.see_used_app();
         }
-        keys::take(self.replace && !self.peek && self.bar.is_some() && self.content.config.win_key == WinKeyFor::Dock);
+        if self.content.panels.tray.is_some() {
+            let only = self.args.test_windows;
+            let left = !todo.read || self.content.renew_tray(only);
+            todo.page |= todo.read && left && self.content.panels.open == Some(Panel::Switch);
+            if left && todo.read {
+                self.deal_page(0.0)?;
+            }
+            // Something else took its place, or the screen is locked.
+            let shown = self.content.panels.tray.as_ref().is_some_and(Tray::is_shown);
+            if !left || shown && self.content.panels.open != Some(Panel::Switch) || self.unseen() {
+                self.stop_switch()?;
+            }
+        }
+        let bar = !self.peek && self.bar.is_some();
+        keys::take(self.replace && bar && self.content.config.win_key == WinKeyFor::Dock);
+        let (tests, free) = (self.args.test_windows.is_some(), !self.full && !self.unseen());
+        let may = (self.replace || tests) && bar && free;
+        let config = &self.content.config;
+        keys::take_switch(may && config.alt_tab != AltTab::Windows, may && config.win_tab != WinTab::Windows);
+        // Not away for a full screen: the keys go on to Windows there.
+        let swipes = bar && config.win_tab != WinTab::Windows && !self.outranked;
+        if swipes != replace(&mut self.swipes, swipes) {
+            self.swipe.iter().for_each(|swipe| swipe.give(swipes));
+        }
         self.make_room(todo.cover, now)?;
         if todo.moved {
             // Everything may lie elsewhere now.
             self.flights.stop();
+            self.stage.stop();
         }
         self.fly(frame);
-        let away = self.locked || self.screen_off || self.rests;
+        let speed = self.content.config.options[Slider::Speed];
+        if let (Some(tray), Some(deck)) = (&self.content.panels.tray, self.stage.deck()) {
+            let shown = tray.sheet().shown;
+            deck.follow(&tray.switch.windows()[shown.clone()], tray.switch.at() - shown.start);
+        }
+        let drawn = self.stage.step(now, self.beat.period(), speed, self.content.scene.calm);
+        if let (Some(recorder), Some(drawn)) = (&mut self.recorder, drawn) {
+            recorder.frame(&drawn);
+        }
+        // The picture of a larger part of the screen goes first, and that takes another picture.
+        let away = self.unseen() || self.rests && self.bar.as_ref().is_none_or(Bar::is_settled);
         let turned = away != replace(&mut self.away, away);
         if turned {
             log!("{}", if away { "dock: nobody looks, the glass rests" } else { "dock: back, the glass goes on" });
@@ -884,6 +1206,10 @@ impl Host {
         };
         if turned {
             bar.away(away);
+        }
+        let sweeps = self.stage.any() || content.panels.open == Some(Panel::Switch);
+        if sweeps != replace(&mut self.sweeps, sweeps) {
+            bar.sweep(sweeps);
         }
         if todo.arrange {
             bar.arrange(content)?;
@@ -916,10 +1242,16 @@ impl Host {
             if let Some(recorder) = &mut self.recorder {
                 recorder.frame(&drawn);
             }
+        } else if frame && !away && bar.plays() {
+            let drawn = bar.play(content, self.beat.period());
+            if let Some(recorder) = &mut self.recorder {
+                recorder.frame(&drawn);
+            }
         }
         // After the last frame, or it would wait until something happens.
         if away || !bar.wants_frame() {
             self.flights.tidy(bar.device());
+            self.stage.tidy(bar.device());
         }
         Ok(())
     }
@@ -946,7 +1278,10 @@ impl Host {
                 let seen = others();
                 config.maximized == Maximized::Dodge && bar.pieces().iter().any(|piece| covers(&seen, *piece, monitor))
             };
-            bar.icon_at(content, &content.item_of(window)?, if opening { self.leaves } else { hides() })
+            let tile = self.tile.filter(|(tile, _)| opening && *tile == window).map(|(_, place)| place);
+            tile.or_else(|| {
+                bar.icon_at(content, &content.item_of(window)?, if opening { self.leaves } else { hides() })
+            })
         };
         let ground = Ground {
             device: bar.device(),
@@ -976,6 +1311,8 @@ impl Host {
         if let (Some(recorder), Some(drawn)) = (&mut self.recorder, drawn) {
             recorder.frame(&drawn);
         }
+        // Later it comes out of its icon again.
+        self.tile = self.tile.filter(|(window, _)| self.flights.coming() == Some(*window));
         for id in take(&mut self.flights.arrived) {
             if let (Some(key), Some(bar)) = (self.content.item_of(id), &mut self.bar) {
                 self.content.scene.nudge(&key);

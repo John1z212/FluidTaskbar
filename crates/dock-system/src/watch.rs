@@ -1,6 +1,7 @@
 //! Threads that follow something and tell only what is new about it.
 
 use std::{
+    ffi::c_void,
     sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     thread,
     time::{Duration, Instant},
@@ -8,8 +9,15 @@ use std::{
 
 use dock_core::weather::next_try;
 use windows::{
-    Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
-    core::Result,
+    Win32::{
+        Foundation::HANDLE,
+        System::{
+            Com::{COINIT_MULTITHREADED, CoInitializeEx},
+            Registry::*,
+            Threading::{CreateEventW, INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEDEFAULT},
+        },
+    },
+    core::{Owned, PCWSTR, Result},
 };
 
 use crate::log;
@@ -51,6 +59,66 @@ impl<S: 'static> Again<S> {
     /// Does something with it, and looks if that tells it is worth it.
     pub fn tell(&self, what: impl FnOnce(&mut S) -> bool + Send + 'static) {
         let _ = self.0.send(Ask::Do(Box::new(what)));
+    }
+}
+
+/// Has a `Watch` look again when something is written below a key of the user's part of the registry.
+pub(crate) struct Written<S> {
+    key: Owned<HKEY>,
+    /// Set when something was written there, and what waits for that.
+    changed: Owned<HANDLE>,
+    wait: HANDLE,
+    /// What the wait calls. Freed once nothing waits.
+    again: *mut Again<S>,
+}
+
+unsafe extern "system" fn written<S: 'static>(again: *mut c_void, _: bool) {
+    // SAFETY: Lives until the wait is over.
+    unsafe { &*again.cast::<Again<S>>() }.look();
+}
+
+impl<S: 'static> Written<S> {
+    pub fn new(path: PCWSTR, again: &Again<S>) -> Result<Self> {
+        let mut key = HKEY::default();
+        // SAFETY: Valid outputs; `Owned` closes both. What the wait is given is freed in `drop`.
+        unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_READ | KEY_NOTIFY, &mut key).ok()?;
+            let key = Owned::new(key);
+            let changed = Owned::new(CreateEventW(None, false, false, None)?);
+            let again = Box::into_raw(Box::new(again.clone()));
+            let mut it = Self { key, changed, wait: HANDLE::default(), again };
+            let (event, how) = (*it.changed, WT_EXECUTEDEFAULT);
+            RegisterWaitForSingleObject(&mut it.wait, event, Some(written::<S>), Some(again.cast()), INFINITE, how)?;
+            Ok(it)
+        }
+    }
+
+    pub fn key(&self) -> HKEY {
+        *self.key
+    }
+
+    pub fn again(&self) -> &Again<S> {
+        // SAFETY: Lives as long as this does.
+        unsafe { &*self.again }
+    }
+
+    /// Hears of the next change. To be asked before looking, so that nothing is missed in between.
+    pub fn ask(&self) {
+        let what = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
+        // SAFETY: Live handles.
+        let _ = unsafe { RegNotifyChangeKeyValue(*self.key, true, what, Some(*self.changed), true) };
+    }
+}
+
+impl<S> Drop for Written<S> {
+    fn drop(&mut self) {
+        // SAFETY: Waits for calls that are under way; after that nobody has `again` any more.
+        unsafe {
+            if !self.wait.is_invalid() {
+                let _ = UnregisterWaitEx(self.wait, Some(HANDLE(-1_isize as *mut _)));
+            }
+            drop(Box::from_raw(self.again));
+        }
     }
 }
 

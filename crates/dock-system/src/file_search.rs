@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use dock_core::find::words;
+use dock_core::{find::words, hidden::Hidden};
 use windows::{
     Win32::{
         Storage::{EnhancedStorage::PKEY_ItemNameDisplay, FileSystem::SearchPathW},
@@ -38,6 +38,8 @@ const QUIET: Duration = Duration::from_millis(80);
 /// How often, and how many times, it is seen whether Everything is back.
 const BACK: Duration = Duration::from_secs(1);
 const TIMES: usize = 60;
+/// So many files of Windows are looked at for some that are not hidden.
+const LOOKED_AT: usize = 4000;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Answer {
@@ -53,27 +55,36 @@ pub struct Answer {
 /// Looks on a thread of its own. Only the last question is answered.
 pub struct FileSearch(Sender<Question>);
 
-type Question = (u32, String, Option<bool>);
+type Question = (u32, String, Look);
+
+/// Where to look.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    /// Everything is asked first, and whether only for the user's own files.
+    pub everything: Option<bool>,
+    pub hidden: Hidden,
+}
 
 impl FileSearch {
     /// Finds at most `most` files. `on` hears on that thread.
     pub fn new(most: usize, on: impl Fn(Answer) + Send + 'static) -> io::Result<Self> {
         let (ask, asked) = channel();
         let work = move || {
-            let everything = |text: &str, own: bool| {
+            let everything = |text: &str, own: bool, hidden: &Hidden| {
                 let home = std::env::var("USERPROFILE").ok();
-                everything::find(text, home.as_deref().filter(|_| own), most).ok_or_else(everything::alone)
+                everything::find(text, home.as_deref().filter(|_| own), hidden, most).ok_or_else(everything::alone)
             };
-            let windows = |text: &str| files(text, most).unwrap_or_default().into_iter().map(hit).collect();
+            let windows = |text: &str, hidden: &Hidden| {
+                files(text, hidden, most).unwrap_or_default().into_iter().map(hit).collect()
+            };
             serve(&asked, BACK, everything, windows, everything::is_ready, on);
         };
         thread::Builder::new().name("find files".into()).spawn(|| with_com(work))?;
         Ok(Self(ask))
     }
 
-    /// `everything`: Everything is asked first, and whether only for the user's own files.
-    pub fn ask(&self, serial: u32, text: &str, everything: Option<bool>) {
-        let _ = self.0.send((serial, text.into(), everything));
+    pub fn ask(&self, serial: u32, text: &str, look: Look) {
+        let _ = self.0.send((serial, text.into(), look));
     }
 }
 
@@ -82,18 +93,19 @@ impl FileSearch {
 fn serve(
     asked: &Receiver<Question>,
     pause: Duration,
-    everything: impl Fn(&str, bool) -> std::result::Result<Vec<Hit>, Alone>,
-    windows: impl Fn(&str) -> Vec<Hit>,
+    everything: impl Fn(&str, bool, &Hidden) -> std::result::Result<Vec<Hit>, Alone>,
+    windows: impl Fn(&str, &Hidden) -> Vec<Hit>,
     is_back: impl Fn() -> bool,
     on: impl Fn(Answer),
 ) {
     let mut next = asked.recv().ok().and_then(|first| last_of(asked, first));
     let mut looks = TIMES;
-    while let Some((serial, text, own)) = next {
-        let (files, alone) = match own.map(|own| everything(&text, own)) {
+    while let Some((serial, text, look)) = next {
+        let hidden = &look.hidden;
+        let (files, alone) = match look.everything.map(|own| everything(&text, own, hidden)) {
             Some(Ok(files)) => (files, None),
-            Some(Err(alone)) => (windows(&text), Some(alone)),
-            None => (windows(&text), None),
+            Some(Err(alone)) => (windows(&text, hidden), Some(alone)),
+            None => (windows(&text, hidden), None),
         };
         on(Answer { serial, files, alone, run: can_run(&text) });
         next = loop {
@@ -106,7 +118,7 @@ fn serve(
                 Err(RecvTimeoutError::Timeout) => {
                     looks -= 1;
                     if is_back() {
-                        break Some((serial, text, own));
+                        break Some((serial, text, look));
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break None,
@@ -133,7 +145,7 @@ fn hit(path: PathBuf) -> Hit {
 }
 
 /// Files and folders of the user with every word at the start of a word of the name.
-fn files(text: &str, most: usize) -> Result<Vec<PathBuf>> {
+fn files(text: &str, hidden: &Hidden, most: usize) -> Result<Vec<PathBuf>> {
     let Some(words) = words(text) else { return Ok(Vec::new()) };
     // SAFETY: Plain COM calls with valid arguments; what Windows made is freed.
     unsafe {
@@ -159,7 +171,9 @@ fn files(text: &str, most: usize) -> Result<Vec<PathBuf>> {
             item[0].take()
         };
         let path = |item: IShellItem| item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|path| take(path).into());
-        Ok(std::iter::from_fn(next).filter_map(path).take(most).collect())
+        // Windows cannot be told to leave folders out. A common word may be on endless files there.
+        let all = std::iter::from_fn(next).take(LOOKED_AT).filter_map(path);
+        Ok(all.filter(|path: &PathBuf| !hidden.hides(&path.to_string_lossy())).take(most).collect())
     }
 }
 
@@ -206,12 +220,14 @@ mod tests {
         let ((ask, asked), (tell, told)) = (channel(), channel());
         let (asks, back) = (runs.clone(), runs.clone());
         thread::spawn(move || {
-            let everything = move |_: &str, _| if asks.load(SeqCst) { Ok(named("all")) } else { Err(Alone::Stopped) };
+            let everything =
+                move |_: &str, _, _: &Hidden| if asks.load(SeqCst) { Ok(named("all")) } else { Err(Alone::Stopped) };
             let pause = Duration::from_millis(20);
-            serve(&asked, pause, everything, |_| named("few"), || back.load(SeqCst), |a| drop(tell.send(a)));
+            serve(&asked, pause, everything, |_, _| named("few"), || back.load(SeqCst), |a| drop(tell.send(a)));
         });
         let next = || told.recv_timeout(Duration::from_secs(5)).map(|a| (a.serial, a.files, a.alone)).unwrap();
-        let ask = |serial| ask.send((serial, "zzqq".into(), Some(false))).unwrap();
+        let ask =
+            |serial| ask.send((serial, "zzqq".into(), Look { everything: Some(false), ..Look::default() })).unwrap();
         ask(1);
         assert_eq!(next(), (1, named("all"), None));
         // Somebody closes it: the next letter is answered by Windows.
@@ -226,11 +242,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "asks the index of this computer"]
+    fn windows_leaves_hidden_folders_out() {
+        with_com(|| {
+            let ask = |hidden: &Hidden| files("a", hidden, 12).unwrap();
+            let all = ask(&Hidden::default());
+            let folder = all[0].parent().unwrap().to_string_lossy().into_owned();
+            let hidden = Hidden::read(vec![folder]);
+            let began = std::time::Instant::now();
+            let rest = ask(&hidden);
+            println!("{} and {} files, {:?}", all.len(), rest.len(), began.elapsed());
+            assert!(rest.iter().all(|file| !hidden.hides(&file.to_string_lossy())));
+            assert!(!rest.contains(&all[0]));
+        });
+    }
+
+    #[test]
     fn only_the_last_question_is_answered() {
         let (tell, told) = channel();
         let search = FileSearch::new(3, move |answer| drop(tell.send(answer))).unwrap();
         for (serial, text) in [(1, "a"), (2, "ab"), (3, "zzqqxxyyzz")] {
-            search.ask(serial, text, None);
+            search.ask(serial, text, Look::default());
         }
         let answer = told.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(answer, Answer { serial: 3, ..Answer::default() });

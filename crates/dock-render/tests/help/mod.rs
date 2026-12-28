@@ -76,6 +76,7 @@ pub fn everything(scale: f32, skin: Skin) -> GlassParams {
         scale,
         skin,
         stain: [0.0; 4],
+        melt: crate::MELT,
     }
 }
 

@@ -20,6 +20,16 @@ use windows::Win32::{
 
 use crate::{content::Content, grip::Press, panels::PanelNews, start::StartNews};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnCard {
+    Look,
+    Click,
+    /// The middle button.
+    Close,
+    /// So far, in 1/120 of a notch. More than 0 is away from the hand.
+    Wheel(i16),
+}
+
 pub enum News {
     /// Where the pointer is on the bar.
     Pointer(Option<(f32, f32)>),
@@ -39,6 +49,8 @@ pub enum News {
     Widgets(Box<dyn FnOnce(&mut Content) + Send>),
     /// The picture of a window for its way into its icon is there, or will not come.
     Picture,
+    /// The pointer did this there, on the window with the cards of Alt+Tab or Win+Tab.
+    Card(OnCard, (i32, i32)),
     /// Files are dragged over the bar, or over the bubble.
     Files {
         bar: bool,
@@ -134,6 +146,8 @@ pub enum Due {
     Banner,
     /// Nobody has walked on along the dock for a while.
     Walk,
+    /// Alt and Tab are held long enough for the tray, or see whether they still are.
+    Tray,
     /// The time of a clock or a reminder is up.
     Ring,
     /// The taskbar of Windows has been shown for long enough.

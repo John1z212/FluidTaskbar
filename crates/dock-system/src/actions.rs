@@ -8,7 +8,7 @@ use std::{
 use dock_core::WindowId;
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, POINT, WAIT_OBJECT_0, WPARAM},
         Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
         System::{
             Com::{CLSCTX_ALL, CoCreateInstance},
@@ -242,6 +242,18 @@ pub fn animate(id: WindowId, on: bool) {
     };
 }
 
+/// Where the pointer is on the screen.
+pub fn pointer() -> Option<(i32, i32)> {
+    let mut at = POINT::default();
+    // SAFETY: A valid point.
+    unsafe { GetCursorPos(&mut at) }.ok().map(|()| (at.x, at.y))
+}
+
+pub fn is_maximised(id: WindowId) -> bool {
+    // SAFETY: Plain question.
+    unsafe { IsZoomed(hwnd(id)) }.as_bool()
+}
+
 /// Asks a window to close. It may ask the user first.
 pub fn close(id: WindowId) {
     // SAFETY: Posting to a window that is gone only fails.
@@ -250,8 +262,9 @@ pub fn close(id: WindowId) {
 
 /// What the menu of a window offers now, as `SC_...`.
 pub fn offers(id: WindowId) -> Vec<u32> {
-    // SAFETY: Plain questions.
-    let (style, zoomed) = unsafe { (GetWindowLongPtrW(hwnd(id), GWL_STYLE) as u32, IsZoomed(hwnd(id)).as_bool()) };
+    // SAFETY: Plain question.
+    let style = unsafe { GetWindowLongPtrW(hwnd(id), GWL_STYLE) as u32 };
+    let zoomed = is_maximised(id);
     let (has, plain) = (|what: WINDOW_STYLE| style & what.0 != 0, !zoomed && !is_minimised(id));
     let all = [
         (SC_RESTORE, !plain),

@@ -1,16 +1,17 @@
-//! Listens to the Windows key, which it keeps from Windows while the dock answers it.
+//! Listens to the Windows key, to Alt+Tab and to Win+Tab, which it keeps from Windows while the dock
+//! answers them.
 
 use std::{
     cell::RefCell,
     io,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
     thread,
 };
 
-use dock_core::apps::Ask;
+use dock_core::{apps::Ask, switch::Turn};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{
@@ -26,6 +27,7 @@ use windows::Win32::{
 
 use crate::{
     actions::{OWN_KEY, input, press_windows, send},
+    alt_tab::{AltTab, Answer, Going, Held, May},
     log,
 };
 
@@ -41,11 +43,15 @@ pub enum KeySignal {
     Tongue,
     /// While somebody walks along the dock: where to. `None` for any other key.
     Walk(Option<VIRTUAL_KEY>),
+    /// Alt+Tab or Win+Tab, and the keys that follow. `heard_switch` says that the dock
+    /// got the first of them.
+    Switch(Turn),
 }
 
 struct Watch {
     on: Box<dyn Fn(KeySignal)>,
     win: WinKey,
+    tab: AltTab,
 }
 
 thread_local! {
@@ -58,8 +64,16 @@ static TAKEN: AtomicBool = AtomicBool::new(false);
 static WALKS: AtomicBool = AtomicBool::new(false);
 /// Whether somebody wants to know what the keyboard writes.
 static FOLLOWS: AtomicBool = AtomicBool::new(false);
+/// Whether the dock answers Alt+Tab now.
+static SWITCHES: AtomicBool = AtomicBool::new(false);
+/// The same for Win+Tab.
+static SPREADS: AtomicBool = AtomicBool::new(false);
+/// Whether somebody goes from window to window now, see `Going`.
+static GOING: AtomicU8 = AtomicU8::new(Going::No as u8);
 static WAITING: Waiting = Waiting(AtomicU64::new(0));
-/// This long without an answer, and Windows opens its own Start.
+/// The same for Alt+Tab and Win+Tab.
+static BEGUN: Waiting = Waiting(AtomicU64::new(0));
+/// This long without an answer, and Windows opens its own Start or its own list of windows.
 const ANSWER_MS: u32 = 400;
 /// A key that means nothing. Seen between the two halves of a press, it keeps Windows from
 /// opening its own Start.
@@ -73,6 +87,42 @@ pub fn take(yes: bool) {
 /// Whether the arrows walk along the dock now, whatever window is in front.
 pub fn walk(on: bool) {
     WALKS.store(on, Relaxed);
+}
+
+/// Whether the dock answers Alt+Tab and Win+Tab, or Windows does.
+pub fn take_switch(turns: bool, all: bool) {
+    SWITCHES.store(turns, Relaxed);
+    SPREADS.store(all, Relaxed);
+}
+
+fn going() -> Going {
+    [Going::No, Going::Turns, Going::All][usize::from(GOING.load(Relaxed)).min(2)]
+}
+
+/// Whether somebody goes from window to window now.
+pub fn switches() -> bool {
+    going() != Going::No
+}
+
+/// The dock got `Turn::Begin` or `Turn::Spread`. Returns whether it was in time: if not, Windows shows its own.
+pub fn heard_switch() -> bool {
+    BEGUN.answered()
+}
+
+/// Nobody goes from window to window any more, although Alt may still be down. The keys that say
+/// so themselves need no answer: the next round may have begun already.
+pub fn end_switch() {
+    GOING.store(Going::No as u8, Relaxed);
+}
+
+/// Whether a mouse button is held down.
+pub fn holds_button() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().any(is_down)
+}
+
+/// Whether Alt is held down.
+pub fn holds_alt() -> bool {
+    is_down(VK_MENU)
 }
 
 /// Whether `KeySignal::Tongue` is wanted.
@@ -105,7 +155,7 @@ impl Drop for KeyWatch {
 pub fn watch(on: impl Fn(KeySignal) + Send + 'static) -> io::Result<KeyWatch> {
     let (tell, told) = mpsc::channel();
     thread::Builder::new().name("keys".into()).spawn(move || {
-        WATCH.set(Some(Watch { on: Box::new(on), win: WinKey::default() }));
+        WATCH.set(Some(Watch { on: Box::new(on), win: WinKey::default(), tab: AltTab::default() }));
         // SAFETY: The hooks are removed by the thread that set them, and their procedures live
         // as long as the program.
         unsafe {
@@ -158,8 +208,75 @@ fn clicked() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(pressed).contains(&true)
 }
 
-/// Follows the Windows key. Returns whether this key is for the dock and not for Windows.
+/// Follows Alt+Tab. Returns whether this key is for the dock and not for Windows.
+fn keep_tab(key: VIRTUAL_KEY, down: bool) -> bool {
+    let held = || Held {
+        shift: is_down(VK_SHIFT),
+        ctrl: is_down(VK_CONTROL),
+        alt: is_down(VK_MENU),
+        windows: is_down(VK_LWIN) || is_down(VK_RWIN),
+    };
+    let (may, going) = (May { turns: SWITCHES.load(Relaxed), all: SPREADS.load(Relaxed) }, going());
+    let answer = WATCH.with_borrow_mut(|watch| {
+        let Some(Watch { tab, win, .. }) = watch else { return Answer::Pass(None) };
+        // What is typed goes through here: nothing is asked that is not needed.
+        let held = if going != Going::No || key == VK_TAB { held() } else { Held::default() };
+        let answer = tab.seen(key, down, is_modifier(key) || is_windows(key), held, may, going);
+        // The Windows key was pressed for this, and not for Start.
+        win.alone &= matches!(answer, Answer::Pass(_));
+        answer
+    });
+    let (turn, new) = match answer {
+        Answer::Pass(turn) => (turn, false),
+        Answer::Keep(turn, new) => (turn, new),
+    };
+    if new {
+        // Otherwise Alt, Windows, or Alt and Shift would have been pressed on their own: that opens
+        // a menu or Start, or changes the language.
+        send(&[input(NOTHING, true), input(NOTHING, false)]);
+    }
+    match turn {
+        Some(Turn::Begin { .. } | Turn::Spread) => {
+            let what = if turn == Some(Turn::Spread) { Going::All } else { Going::Turns };
+            GOING.store(what as u8, Relaxed);
+            BEGUN.told(ticks());
+            // SAFETY: A timer of this thread, which has a message loop.
+            unsafe { SetTimer(None, 0, ANSWER_MS, Some(switch_due)) };
+        }
+        Some(Turn::Choose | Turn::Cancel) => end_switch(),
+        _ => {}
+    }
+    if let Some(turn) = turn {
+        tell(KeySignal::Switch(turn));
+    }
+    matches!(answer, Answer::Keep(..))
+}
+
+unsafe extern "system" fn switch_due(_: HWND, _: u32, timer: usize, _: u32) {
+    // SAFETY: Ends the timer that called.
+    let _ = unsafe { KillTimer(None, timer) };
+    if !BEGUN.is_over(ticks()) {
+        return;
+    }
+    log!("keys: the dock did not answer, Windows goes from window to window");
+    let all = going() == Going::All;
+    end_switch();
+    let tab = [input(VK_TAB, true), input(VK_TAB, false)];
+    if is_down(if all { VK_LWIN } else { VK_MENU }) {
+        send(&tab);
+    } else if all {
+        press_windows(Some(VK_TAB));
+    } else {
+        let [down, up] = tab;
+        send(&[input(VK_LMENU, true), down, up, input(VK_LMENU, false)]);
+    }
+}
+
+/// Follows all keys. Returns whether this key is for the dock and not for Windows.
 fn keep(key: VIRTUAL_KEY, down: bool) -> bool {
+    if keep_tab(key, down) {
+        return true;
+    }
     if WALKS.load(Relaxed) && !is_modifier(key) && !is_windows(key) {
         const STEPS: [VIRTUAL_KEY; 10] =
             [VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_TAB, VK_UP, VK_RETURN, VK_SPACE, VK_APPS, VK_ESCAPE];
@@ -211,6 +328,7 @@ unsafe extern "system" fn answer_due(_: HWND, _: u32, timer: usize, _: u32) {
 }
 
 unsafe extern "system" fn switched(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    WATCH.with_borrow_mut(|watch| watch.iter_mut().for_each(|watch| watch.tab.forget()));
     tell(KeySignal::Desktop);
 }
 
@@ -223,8 +341,9 @@ impl Waiting {
         let _ = self.0.compare_exchange(0, now, Relaxed, Relaxed);
     }
 
-    fn answered(&self) {
-        self.0.store(0, Relaxed);
+    /// Returns whether one was waiting.
+    fn answered(&self) -> bool {
+        self.0.swap(0, Relaxed) != 0
     }
 
     /// Whether the oldest press has waited for too long. A younger one has a timer of its own,
@@ -232,10 +351,8 @@ impl Waiting {
     fn is_over(&self, now: u64) -> bool {
         let since = self.0.load(Relaxed);
         let over = since != 0 && now.saturating_sub(since) + 20 >= u64::from(ANSWER_MS);
-        if over {
-            self.answered();
-        }
-        over
+        // The answer may come this very moment.
+        over && self.answered()
     }
 }
 

@@ -79,7 +79,7 @@ struct Written {
     guid: Option<GUID>,
 }
 
-fn value(path: &str, name: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
+pub(crate) fn value(path: &str, name: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
     let (path, mut size) = (HSTRING::from(path), 0);
     // SAFETY: Asks for the size first, and then gives as much.
     unsafe {
@@ -92,7 +92,7 @@ fn value(path: &str, name: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
     }
 }
 
-fn words(path: &str, name: PCWSTR) -> Option<String> {
+pub(crate) fn words(path: &str, name: PCWSTR) -> Option<String> {
     let bytes = value(path, name, RRF_RT_REG_SZ)?;
     let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|two| u16::from_le_bytes(*two)).collect();
     let text = String::from_utf16_lossy(&units);

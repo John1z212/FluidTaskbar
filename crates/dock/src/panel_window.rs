@@ -1,10 +1,14 @@
 //! The bubble's own window: it lies unseen over the bubble, takes the pointer and the keys, and
 //! holds the live pictures of other windows.
 
-use std::mem::size_of;
+use std::mem::{replace, size_of};
 
 use dock_core::geometry::Rect;
-use dock_system::thumbnails::{Place, Thumbnails};
+use dock_system::{
+    keys,
+    thumbnails::{Place, Thumbnails},
+    window_list::lay_on_top,
+};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -25,11 +29,13 @@ pub struct PanelWindow {
     pub pictures: Thumbnails,
     /// Whether the pointer is on it.
     pub hovered: bool,
+    /// A click leaves the window in use what it is.
+    quiet: bool,
 }
 
 impl PanelWindow {
     pub fn new(hwnd: HWND) -> Self {
-        Self { hwnd, at: None, pictures: Thumbnails::new(hwnd), hovered: false }
+        Self { hwnd, at: None, pictures: Thumbnails::new(hwnd), hovered: false, quiet: false }
     }
 
     pub fn has_keys(&self) -> bool {
@@ -42,10 +48,14 @@ impl PanelWindow {
         // SAFETY: This thread's own live window. The user just clicked on the dock, so it may
         // come to the front.
         unsafe {
+            let quiet = keys::switches() && !keys;
+            if replace(&mut self.quiet, quiet) != quiet {
+                let how = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) & !(WS_EX_NOACTIVATE.0 as isize);
+                let how = if quiet { how | WS_EX_NOACTIVATE.0 as isize } else { how };
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, how);
+            }
             if self.at.replace(at) != Some(at) {
-                let order = if first { Default::default() } else { SWP_NOZORDER };
-                let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | order;
-                SetWindowPos(self.hwnd, Some(HWND_TOPMOST), at.l, at.t, at.width(), at.height(), flags)?;
+                lay_on_top(self.hwnd, at, first)?;
             }
             if keys && first && !self.has_keys() {
                 let _ = SetForegroundWindow(self.hwnd);
@@ -67,7 +77,8 @@ impl PanelWindow {
     pub fn show(&mut self, places: impl Iterator<Item = Place>) {
         let Some(Rect { l, t, .. }) = self.at else { return };
         let here = |Rect { l: x, t: y, r, b }: Rect| Rect { l: x - l, t: y - t, r: r - l, b: b - t };
-        let places: Vec<Place> = places.map(|place| Place { rect: here(place.rect), ..place }).collect();
+        let places: Vec<Place> =
+            places.map(|place| Place { rect: here(place.rect), cut: here(place.cut), ..place }).collect();
         self.pictures.show(&places);
     }
 }
@@ -95,6 +106,10 @@ pub extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         // A finger or a pen does not move there first, and has to be heard leaving as well.
         hear_leave(hwnd);
         told(PanelNews::Pointer(Some(at)));
+    }
+    if msg == WM_MOUSEACTIVATE && keys::switches() {
+        // The window in use stays that until another one is chosen.
+        return LRESULT(MA_NOACTIVATE as isize);
     }
     told(match msg {
         WM_MOUSEMOVE => return LRESULT(0),

@@ -3,7 +3,10 @@
 
 use std::{
     mem::size_of,
-    sync::mpsc::{Receiver, Sender, TryRecvError, channel},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, TryRecvError, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -41,6 +44,75 @@ pub struct Picture<'a> {
 pub fn read(id: WindowId, done: impl FnOnce(Option<Picture>) + Send + 'static) {
     // Without a thread `done` is dropped, and the window goes without an effect.
     let _ = thread::Builder::new().name("window picture".into()).spawn(move || with_picture(id, done));
+}
+
+/// So many pixels are read at once, if it is more than one window: about 40 ms, most of which is
+/// waiting. So several are read side by side, but no more than need little memory.
+const AT_ONCE: i32 = 2_300_000;
+const SIDE_BY_SIDE: usize = 3;
+
+/// Reads several windows, each in the size that is given, on threads of its own: a few at once,
+/// the first ones first. `each` gets them as soon as they are there; those that cannot be read are
+/// left out. It stops once `each` says that nobody waits for them any more.
+pub fn read_all(
+    windows: Vec<(WindowId, (i32, i32))>,
+    each: impl Fn(WindowId, Picture) -> bool + Send + Sync + 'static,
+) {
+    let lots = lots(&windows);
+    let (count, all) = (lots.len().min(SIDE_BY_SIDE), Arc::new((Mutex::new(lots.into_iter()), each)));
+    for _ in 0..count {
+        let all = all.clone();
+        // Without a thread the windows go without pictures.
+        let _ = thread::Builder::new().name("window pictures".into()).spawn(move || {
+            let Ok(host) = Host::new() else { return };
+            let mut lent = Thumbnails::new(host.0);
+            let next = || all.0.lock().ok()?.next();
+            while let Some(lot) = next() {
+                if !read_lot(&lot, &host, &mut lent, &all.1) {
+                    // Nor do the others go on.
+                    _ = all.0.lock().map(|mut rest| rest.by_ref().for_each(drop));
+                }
+            }
+        });
+    }
+}
+
+/// The windows that are read at once: where they lie on one picture, and how large that is.
+type Lot = (Vec<Place>, (i32, i32));
+
+fn lots(windows: &[(WindowId, (i32, i32))]) -> Vec<Lot> {
+    let mut lots: Vec<Lot> = Vec::new();
+    for (id, (w, h)) in windows {
+        let (w, h) = ((*w).clamp(1, LARGEST as i32), (*h).clamp(1, LARGEST as i32));
+        let fits = |(_, (wide, tall)): &&mut Lot| (tall + h) * w.max(*wide) <= AT_ONCE && tall + h <= LARGEST as i32;
+        let (places, (wide, tall)) = match lots.pop_if(|lot| fits(&lot)) {
+            Some(lot) => lot,
+            None => (Vec::new(), (1, 0)),
+        };
+        let mut places = places;
+        places.push(Place::whole(*id, Rect { l: 0, t: tall, r: w, b: tall + h }));
+        lots.push((places, (wide.max(w), tall + h)));
+    }
+    lots
+}
+
+/// Returns whether anybody waits for more.
+fn read_lot(
+    (places, size): &Lot,
+    host: &Host,
+    lent: &mut Thumbnails,
+    each: impl Fn(WindowId, Picture) -> bool,
+) -> bool {
+    // Windows lends no picture of a window that is gone, or never had one.
+    let there: Vec<_> = places.iter().filter(|place| lent.size(place.window).is_some()).copied().collect();
+    let Ok(drawn) = Drawing::all(&there, host, lent, *size) else { return true };
+    let (row, all) = (size.0 as usize * 4, drawn.bgra());
+    there.into_iter().all(|place| {
+        let (w, h) = (place.rect.width() as usize * 4, place.rect.height() as u32);
+        let rows = all.chunks_exact(row).skip(place.rect.t as usize).take(h as usize);
+        let bgra: Vec<u8> = rows.flat_map(|row| &row[..w]).copied().collect();
+        each(place.window, Picture { size: (w as u32 / 4, h), bgra: &bgra })
+    })
 }
 
 /// Enough to tell a window from an empty one, and too few to cost anything.
@@ -163,6 +235,11 @@ struct Drawing {
 impl Drawing {
     /// Has the picture drawn on `host`, pixel for pixel, and that drawn here.
     fn of(id: WindowId, host: &Host, lent: &mut Thumbnails, (w, h): (i32, i32)) -> Result<Self> {
+        Self::all(&[Place::whole(id, Rect { l: 0, t: 0, r: w, b: h })], host, lent, (w, h))
+    }
+
+    /// The same with several of them on a picture of this size.
+    fn all(places: &[Place], host: &Host, lent: &mut Thumbnails, (w, h): (i32, i32)) -> Result<Self> {
         #[allow(non_snake_case)]
         let bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -179,7 +256,7 @@ impl Drawing {
         unsafe {
             let bitmap = Owned::new(CreateDIBSection(None, &about, DIB_RGB_COLORS, &mut bits, None, 0)?);
             SetWindowPos(host.0, None, NOWHERE, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER)?;
-            lent.show(&[Place { window: id, rect: Rect { l: 0, t: 0, r: w, b: h }, alpha: 1.0 }]);
+            lent.show(places);
             let _ = ShowWindow(host.0, SW_SHOWNOACTIVATE);
             DwmFlush()?;
             let dc = CreateCompatibleDC(None);
@@ -276,6 +353,53 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
         assert!(with_picture(id, |picture| picture.is_none()));
         assert!(state_of(id) == Seen::Gone && !exists(id) && returns_to(id, size).is_none());
+    }
+
+    #[test]
+    fn many_windows_are_read_at_once_each_in_its_size() {
+        let (one, two) = (coloured(0x1450a0, (300, 220)), coloured(0x28a03c, (260, 300)));
+        let ids = [one, two].map(|hwnd| hwnd.0 as isize);
+        let (told, news) = channel();
+        read_all(vec![(ids[0], (150, 110)), (77, (50, 50)), (ids[1], (60, 80))], move |id, picture| {
+            let (w, h) = picture.size;
+            let at = ((h / 2 * w + w / 2) * 4) as usize;
+            assert_eq!(picture.bgra.len() as u32, w * h * 4);
+            told.send((id, picture.size, picture.bgra[at..at + 3].to_vec())).is_ok()
+        });
+        // Ends once the thread is through.
+        let seen: Vec<_> = news.iter().collect();
+        // SAFETY: This thread's own windows.
+        [one, two].into_iter().for_each(|hwnd| unsafe { DestroyWindow(hwnd).unwrap() });
+        assert_eq!(seen, [(ids[0], (150, 110), vec![0x14, 0x50, 0xa0]), (ids[1], (60, 80), vec![0x28, 0xa0, 0x3c])]);
+    }
+
+    #[test]
+    fn no_lot_is_too_large_and_none_is_left_out() {
+        for (size, count, most) in [((1300, 800), 9, 5), ((300, 200), 60, 3), ((9000, 9000), 3, 3), ((0, 0), 5, 1)] {
+            let windows: Vec<_> = (0..count).map(|n| (n, size)).collect();
+            let lots = lots(&windows);
+            assert!(lots.len() <= most, "{size:?}: {}", lots.len());
+            assert!(lots.iter().flat_map(|(places, _)| places).map(|place| place.window).eq(0..count));
+            for (places, (w, h)) in &lots {
+                assert!(places.len() == 1 || w * h <= AT_ONCE && *h <= LARGEST as i32);
+                assert_eq!(places.last().map(|place| (place.rect.r, place.rect.b)), Some((*w, *h)));
+            }
+        }
+    }
+
+    /// `cargo test --release how_long -- --ignored --nocapture`
+    #[test]
+    #[ignore = "only measures"]
+    fn how_long_five_cards_take() {
+        let five = [0; 5].map(|_| coloured(0x1450a0, (1200, 900)));
+        for _ in 0..5 {
+            let (began, (told, news)) = (Instant::now(), channel());
+            let five = five.map(|hwnd| (hwnd.0 as isize, (1300, 812))).to_vec();
+            read_all(five, move |_, _| told.send(began.elapsed()).is_ok());
+            println!("{:?}", news.iter().collect::<Vec<_>>());
+        }
+        // SAFETY: This thread's own windows.
+        five.into_iter().for_each(|hwnd| unsafe { DestroyWindow(hwnd).unwrap() });
     }
 
     #[test]

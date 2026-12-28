@@ -73,7 +73,7 @@ fn dwm<T>(id: WindowId, what: DWMWINDOWATTRIBUTE, mut answer: T) -> T {
 
 /// Whether anybody can see it: windows on other desktops, and apps Windows keeps ready, are
 /// cloaked.
-pub(crate) fn is_there(id: WindowId) -> bool {
+pub fn is_there(id: WindowId) -> bool {
     // SAFETY: Plain question.
     unsafe { IsWindowVisible(hwnd(id)) }.as_bool() && dwm(id, DWMWA_CLOAKED, 0u32) == 0
 }
@@ -117,9 +117,52 @@ fn all() -> Vec<WindowId> {
     all
 }
 
+/// These windows from the top to the bottom, without those that are gone.
+pub fn from_the_top(windows: &[WindowId]) -> Vec<WindowId> {
+    all().into_iter().filter(|window| windows.contains(window)).collect()
+}
+
 /// The one of these windows that lies above the others.
 pub fn topmost(windows: &[WindowId]) -> Option<WindowId> {
     all().into_iter().find(|window| windows.contains(window))
+}
+
+/// What a window of the dock goes below when it lies above all others: `HWND_TOPMOST`, or the
+/// picture that another program than `own` draws around the pointer, or instead of it. The dock
+/// would hide that one until its program looks after it again.
+fn below_what(own: u32) -> HWND {
+    let mut pointer = POINT::default();
+    // SAFETY: A valid output.
+    if unsafe { GetCursorPos(&mut pointer) }.is_err() {
+        return HWND_TOPMOST;
+    }
+    let mut below = HWND_TOPMOST;
+    // A list, for going from one to the next ends too early when one of them goes meanwhile.
+    for id in all() {
+        let has = |what: WINDOW_EX_STYLE| styles(id).1 & what.0 == what.0;
+        if process_of(id) == own || !is_there(id) {
+            continue;
+        }
+        let mut r = RECT::default();
+        // SAFETY: A valid output, left empty if the window is gone.
+        let _ = unsafe { GetWindowRect(hwnd(id), &mut r) };
+        let around = (r.left..r.right).contains(&pointer.x) && (r.top..r.bottom).contains(&pointer.y);
+        if !around || !has(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT) {
+            break;
+        }
+        below = hwnd(id);
+    }
+    below
+}
+
+/// Shows a window of the dock, one that is always on top, above all others there and in this
+/// size, but leaves the keyboard where it is. Without `first` it keeps its place among them.
+pub fn lay_on_top(window: HWND, at: Rect, first: bool) -> Result<()> {
+    let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | if first { Default::default() } else { SWP_NOZORDER };
+    // SAFETY: `window` belongs to the caller, the other one only orders it.
+    let put = |below| unsafe { SetWindowPos(window, Some(below), at.l, at.t, at.width(), at.height(), flags) };
+    // The other one may have gone in the meantime.
+    put(if first { below_what(std::process::id()) } else { HWND_TOPMOST }).or_else(|_| put(HWND_TOPMOST))
 }
 
 /// Windows has no documented way to ask which app a window without an id belongs to; its own
@@ -462,6 +505,10 @@ pub fn count_in_points() {
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+/// For the tests that lay windows above all others: they would lie above each other's.
+#[cfg(test)]
+pub static ON_TOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +533,43 @@ mod tests {
         let (ex, style) = (WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW);
         // SAFETY: Static names; a layered window without a picture stays invisible.
         unsafe { CreateWindowExW(ex, w!("STATIC"), w!(""), style, 20, 20, 300, 220, None, None, None, None) }.unwrap()
+    }
+
+    #[test]
+    fn the_dock_stays_below_a_pointer_that_another_program_draws() {
+        let _top = ON_TOP.lock();
+        count_in_points();
+        // Always on top from the first, as those of the dock: Windows does not always make one so later.
+        let ex = WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST;
+        // SAFETY: Static names; a layered window without a picture stays invisible.
+        let window =
+            || unsafe { CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 9, 9, None, None, None, None) };
+        let (drawn, dock) = (window().unwrap(), window().unwrap());
+        let ids = [drawn, dock].map(|hwnd| hwnd.0 as WindowId);
+        let mut at = POINT::default();
+        // SAFETY: A valid output.
+        unsafe { GetCursorPos(&mut at) }.unwrap();
+        let place = Rect { l: at.x - 100, t: at.y - 100, r: at.x + 100, b: at.y + 100 };
+        lay_on_top(dock, place, true).unwrap();
+        lay_on_top(drawn, place, true).unwrap();
+        assert_eq!(from_the_top(&ids), ids);
+        // Seen as those of another program.
+        let below = below_what(0);
+        assert_ne!(below, HWND_TOPMOST);
+        // SAFETY: These are windows of this test.
+        unsafe {
+            SetWindowPos(dock, Some(below), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            assert_eq!(from_the_top(&ids), ids);
+            assert!(styles(ids[1]).1 & WS_EX_TOPMOST.0 != 0, "and above all ordinary windows");
+            // A bar elsewhere is no pointer.
+            SetWindowPos(drawn, Some(HWND_TOPMOST), at.x + 200, at.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            assert_eq!(below_what(0), HWND_TOPMOST);
+            // One that is gone does not count, and its own are no reason to go lower.
+            DestroyWindow(drawn).unwrap();
+            lay_on_top(dock, place, true).unwrap();
+            assert_ne!(below_what(std::process::id()), dock);
+            DestroyWindow(dock).unwrap();
+        }
     }
 
     #[test]

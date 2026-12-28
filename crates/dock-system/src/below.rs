@@ -270,6 +270,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::window_list::ON_TOP;
 
     /// Windows lets one thread of a program look at a time.
     static ONE: Mutex<()> = Mutex::new(());
@@ -290,7 +291,7 @@ mod tests {
     #[test]
     fn it_sees_what_lies_below_a_window() {
         const PLACE: Rect = Rect { l: 8, t: 8, r: 72, b: 24 };
-        let _one = ONE.lock();
+        let (_one, _top) = (ONE.lock(), ON_TOP.lock());
         let class = |name, colour| {
             // SAFETY: Plain calls; the windows go with this thread.
             unsafe {

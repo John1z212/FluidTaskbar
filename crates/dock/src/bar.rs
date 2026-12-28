@@ -16,8 +16,9 @@ use dock_core::{
     geometry::{HEIGHT, Rect, bar_rect},
     options::{Options, Skin, Slider},
     row::ItemKey,
+    scenery::Show,
 };
-use dock_render::{Drawn, Glass, GlassParams, MARGIN, Sprites, UNCUT, reach_of};
+use dock_render::{Drawn, Glass, GlassParams, MARGIN, MELT, Name, Names, Sprites, UNCUT, reach_of};
 use dock_system::{
     actions::switch_to,
     capture::{Capture, CaptureEvent},
@@ -28,6 +29,7 @@ use dock_system::{
     log,
     thumbnails::Place,
     wallpaper::wallpaper,
+    window_list::lay_on_top,
 };
 use windows::{
     Win32::{
@@ -55,9 +57,10 @@ use crate::{
     content::Content,
     grip::{Button, Grip, LetGo, Press},
     news::{News, tell},
-    page::Face,
+    page::{Face, PartId},
     panel_window::{PanelWindow, hear_leave, point, procedure},
     panels::Panel,
+    samples::{Samples, Tile},
     sources::later,
 };
 
@@ -201,6 +204,8 @@ pub struct Bar {
     /// shrunk.
     region: Rect,
     region_due: Option<Rect>,
+    /// The pictures of a larger one are still held.
+    shrinks: bool,
     /// The part of the screen the wallpaper was read for.
     papered: Rect,
     /// Where the pointer is in the input window.
@@ -221,6 +226,8 @@ pub struct Bar {
     last: Option<Instant>,
     /// A bubble has gone since the graphics card last gave back what it does not need.
     trim_due: bool,
+    // It needs the window of the panel, so it goes first.
+    samples: Option<Samples>,
     pub panel: PanelWindow,
     /// Whether files can be left here now, and what hears of them.
     takes: Rc<Cell<[bool; 2]>>,
@@ -269,6 +276,7 @@ impl Bar {
             pieces: Vec::new(),
             region,
             region_due: None,
+            shrinks: false,
             papered: region,
             pointer: None,
             pressed: None,
@@ -281,6 +289,7 @@ impl Bar {
             dirty: false,
             last: None,
             trim_due: false,
+            samples: None,
             panel: PanelWindow::new(panel),
             takes,
             _drops: drops,
@@ -334,6 +343,7 @@ impl Bar {
         if moved {
             self.layout = layout;
             content.panels.forget();
+            self.samples = None;
             self.panel.hide();
             self.see(layout.view)?;
         }
@@ -499,6 +509,8 @@ impl Bar {
         self.wake();
         if let Some(place) = content.panels.bubble.stands_at() {
             let at = self.layout.on_screen(place);
+            // The bar goes on hearing what is done to it.
+            let at = Rect { b: at.b.min(self.layout.bar.t), ..at };
             self.panel.place(at, content.panels.wants_keys(), content.panels.comes_first())?;
             let view = self.layout.with_shadow(at, self.view);
             if view != self.view {
@@ -536,6 +548,7 @@ impl Bar {
     }
 
     fn look_at(&mut self, region: Rect, content: &Content) -> Result<()> {
+        self.shrinks = self.capturing && region.width() * region.height() < self.region.width() * self.region.height();
         (self.region, self.region_due) = (region, None);
         if let Some(capture) = &self.capture {
             capture.set_region(region);
@@ -562,6 +575,10 @@ impl Bar {
                 if let Some(picture) = capture.latest().filter(|picture| picture.rect == self.region) {
                     let frost = content.config.options[Slider::Frost];
                     self.glass.prepare(&picture, frost, self.layout.scale)?;
+                    if replace(&mut self.shrinks, false) {
+                        drop(picture);
+                        self.device.trim();
+                    }
                     self.dirty = true;
                 }
             }
@@ -571,7 +588,7 @@ impl Bar {
                 self.dirty = true;
             }
             CaptureEvent::Lost => {
-                self.capturing = false;
+                (self.capturing, self.shrinks) = (false, false);
                 self.show_wallpaper(content)?;
             }
         }
@@ -582,6 +599,13 @@ impl Bar {
     pub fn away(&self, on: bool) {
         if let Some(capture) = &self.capture {
             capture.pause(on);
+        }
+    }
+
+    /// Whether windows as large as the screen fly over it.
+    pub fn sweep(&self, on: bool) {
+        if let Some(capture) = &self.capture {
+            capture.sweep(on);
         }
     }
 
@@ -635,9 +659,7 @@ impl Bar {
     /// `first`: above all others. Not when it only grows, as the menu of a program may be open.
     fn place(&self, first: bool) -> Result<()> {
         for (hwnd, r) in [(self.windows.0, self.layout.window), (self.windows.1, self.layout.bar)] {
-            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | if first { Default::default() } else { SWP_NOZORDER };
-            // SAFETY: Both windows are live and belong to this thread.
-            unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), r.l, r.t, r.width(), r.height(), flags)? };
+            lay_on_top(hwnd, r, first)?;
         }
         // Between its pieces clicks go to what is below.
         let input = self.layout.bar;
@@ -710,6 +732,12 @@ impl Bar {
         let y = (HEIGHT / 2.0 + if hidden { scene.hidden } else { 0.0 }) * scale;
         let half = scene.icon() / 2.0;
         Some(self.layout.on_screen([x - half, y - half, x + half, y + half]))
+    }
+
+    /// Where a part of the open panel is on the screen now.
+    pub fn part_at(&self, content: &Content, part: PartId) -> Option<Rect> {
+        let shown = content.panels.bubble.parts().find(|shown| shown.part.id == part)?;
+        Some(self.layout.on_screen(shown.rect.map(f32::round)))
     }
 
     pub fn device(&self) -> &Device {
@@ -789,6 +817,11 @@ impl Bar {
         self.moving || self.dirty
     }
 
+    /// Whether nothing is held any more that only an open bubble needs.
+    pub fn is_settled(&self) -> bool {
+        self.region_due.is_none() && !self.shrinks
+    }
+
     /// Moves everything on to now and draws it. `beat` is the time between two frames.
     pub fn frame(&mut self, content: &mut Content, beat: Duration) -> Result<Frame> {
         let now = Instant::now();
@@ -796,7 +829,9 @@ impl Bar {
         let dt = interval.unwrap_or(beat).as_secs_f32() * content.config.options[Slider::Speed];
         let (still, was_on) = (content.scene.calm, content.panels.bubble.is_on());
         // All of them, whatever the first one says.
-        let moving = content.scene.step(dt)
+        let scene = content.scene.step(dt);
+        content.panels.bubble.stand_on(content.scene.widest());
+        let moving = scene
             | content.panels.step(dt, content.config.options[Slider::Panels], still)
             | content.badges.step(dt, still)
             | content.shelf.step(dt, still)
@@ -818,6 +853,7 @@ impl Bar {
         self.dirty = false;
         let drawn = self.draw(content)?;
         self.show_windows(content);
+        self.show_samples(content, beat);
         if !moving {
             content.keep_texts(&mut self.sprites);
             self.sprites.tidy(content.shown());
@@ -831,6 +867,49 @@ impl Bar {
         Ok(Frame { interval, drawn })
     }
 
+    /// What the cards are called, as they show it. `None`: they do without.
+    pub fn names(&mut self, names: &[Name], scale: f32) -> Option<Names> {
+        let made = Names::new(&self.device, &mut self.sprites, names, scale);
+        made.inspect_err(|e| log!("switch: the cards have no names: {e}")).ok()
+    }
+
+    /// Whether something plays on the open page while all else stands still.
+    pub fn plays(&self) -> bool {
+        self.samples.as_ref().is_some_and(Samples::moves)
+    }
+
+    /// Goes on with that alone; the glass stays as it is.
+    pub fn play(&mut self, content: &Content, beat: Duration) -> Frame {
+        let gpu_ms = self.show_samples(content, beat);
+        Frame { interval: None, drawn: Drawn { gpu_ms, shown: None } }
+    }
+
+    fn show_samples(&mut self, content: &Content, beat: Duration) -> Option<f32> {
+        let (layout, bubble, config) = (&self.layout, &content.panels.bubble, &content.config);
+        let tiles = bubble.parts().filter_map(|shown| {
+            let Face::Sample(show) = shown.part.face else { return None };
+            let [rect, clip] = [shown.rect, shown.clip].map(|rect| layout.on_screen(rect.map(f32::round)));
+            Some(Tile { show, rect, clip, alpha: shown.alpha, on: bubble.is_over(shown.part.id) })
+        });
+        let tiles: Vec<Tile> = tiles.collect();
+        if tiles.is_empty() {
+            self.samples = None;
+            return None;
+        }
+        if self.samples.is_none() {
+            // Not before the glass is where it belongs.
+            let place = self.panel.at.filter(|_| bubble.is_open() && !bubble.is_moving())?;
+            self.samples = Samples::new(&self.device, self.panel.hwnd, place)
+                .inspect_err(|e| log!("settings: nothing can be played: {e}"))
+                .ok();
+        }
+        let chosen = [Show::Turns(config.alt_tab), Show::All(config.win_tab)];
+        let pace = (beat, config.options[Slider::Speed], content.scene.calm);
+        let shown = self.samples.as_mut()?.show(&tiles, chosen, bubble.is_open(), pace);
+        // If the graphics card is gone the glass finds out as well.
+        shown.inspect_err(|e| log!("settings: it could not be played: {e}")).ok().flatten()
+    }
+
     fn draw(&mut self, content: &mut Content) -> Result<Drawn> {
         let (Layout { monitor, bar, scale, .. }, view) = (self.layout, self.view);
         let (x, y) = ((monitor.width() / 2 + monitor.l - view.l) as f32, (bar.t - view.t) as f32);
@@ -842,12 +921,32 @@ impl Bar {
             (cut[0], cut[1]) = (x + pair[0][1], x + pair[1][0]);
         }
         let (l, r) = if count > 1 { (pieces[0][0], pieces[count - 1][1]) } else { (l, r) };
+        let place = |[l, t, r, b]: [f32; 4]| [x + l, y + t, x + r, y + b];
+        let mut bar = place([l, t, r, b]);
+        let mut bubble = bubble.map(|(rect, radius)| (place(rect), radius));
+        let mut melt = MELT;
+        let mut drop = ([x + d.l, y + t + d.t, x + d.r, y + t + d.b], d.alpha);
+        if content.panels.bubble.grown().is_some()
+            && let Some((tray, _)) = bubble
+        {
+            // The drop goes from window to window there.
+            drop = content.panels.bubble.droplet().map_or((drop.0, 0.0), |(rect, alpha)| (place(rect), alpha));
+            if count > 1 {
+                // It flows over the other pieces, all of which end where it does.
+                bubble = Some((tray, content.config.options[Slider::Radius] * scale));
+                melt = 1.0;
+            } else {
+                bar = [bar[0].min(tray[0]), bar[1].min(tray[1]), bar[2].max(tray[2]), bar[3]];
+                bubble = None;
+            }
+        }
         let params = GlassParams {
-            bar: [x + l, y + t, x + r, y + b],
+            bar,
             cuts,
-            drop: [x + d.l, y + t + d.t, x + d.r, y + t + d.b],
-            drop_alpha: d.alpha,
-            bubble: bubble.map(|([l, t, r, b], radius)| ([x + l, y + t, x + r, y + b], radius)),
+            drop: drop.0,
+            drop_alpha: drop.1,
+            bubble,
+            melt,
             scale,
             skin: content.config.options.skin,
             stain: content.dye.now(),
@@ -858,15 +957,21 @@ impl Bar {
     /// Has Windows draw the live pictures where the bubble leaves room for them.
     fn show_windows(&mut self, content: &Content) {
         let layout = &self.layout;
+        let grown = content.panels.bubble.grown().is_some();
         self.panel.show(content.panels.bubble.parts().filter_map(|shown| {
             let Face::Window(window) = shown.part.face else { return None };
-            // They cannot be cut to the shape of the glass, so they wait until it is large
-            // enough.
+            let place = Place::whole(window, layout.on_screen(shown.rect.map(f32::round)));
+            if grown {
+                let cut = layout.on_screen(shown.clip.map(f32::round));
+                return Some(Place { cut, alpha: shown.alpha, ..place });
+            }
+            // They can only be cut straight, and the glass is round, so they wait until it is
+            // large enough.
             let ([l, t, r, b], c) = (shown.rect, shown.clip);
             let seen = (r.min(c[2]) - l.max(c[0])).max(0.0) * (b.min(c[3]) - t.max(c[1])).max(0.0);
             let share = seen / ((r - l) * (b - t)).max(1.0);
             let alpha = shown.alpha * ((share - 0.85) / 0.15).clamp(0.0, 1.0);
-            Some(Place { window, rect: layout.on_screen(shown.rect.map(f32::round)), alpha })
+            Some(Place { alpha, ..place })
         }));
     }
 }

@@ -9,6 +9,7 @@ mod beat;
 mod board;
 mod bubble;
 mod content;
+mod deck;
 mod dye;
 #[cfg(test)]
 mod fits;
@@ -22,12 +23,14 @@ mod news;
 mod page;
 mod panel_window;
 mod panels;
+mod samples;
 mod scene;
 mod settings;
 mod shelf;
 mod sources;
 mod start;
 mod start_page;
+mod switcher;
 mod text_field;
 mod widgets;
 

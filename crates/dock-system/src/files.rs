@@ -1,14 +1,18 @@
 //! What can be done with a file, as the folders of Windows do it.
 
-use std::{cell::RefCell, mem::size_of, path::Path};
+use std::{
+    cell::RefCell,
+    mem::size_of,
+    path::{Path, PathBuf},
+};
 
 use windows::{
     Win32::{
         Foundation::{E_ABORT, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::{
             Com::{
-                CLSCTX_ALL, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0,
-                TYMED_HGLOBAL,
+                CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject,
+                STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
             },
             DataExchange::RegisterClipboardFormatW,
             LibraryLoader::GetModuleHandleW,
@@ -17,10 +21,10 @@ use windows::{
         },
         UI::{Shell::*, WindowsAndMessaging::*},
     },
-    core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, Ref, Result, implement, w},
+    core::{Error, GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, Ref, Result, implement, w},
 };
 
-use crate::{com::aside, log};
+use crate::{actions::let_others_front, com::aside, log, programs::take};
 
 fn item(file: &Path) -> Result<IShellItem> {
     // SAFETY: A plain call with a text that outlives it.
@@ -43,6 +47,24 @@ fn with_ole(name: &'static str, work: impl FnOnce() -> Result<()> + Send + 'stat
             }
             OleUninitialize();
         }
+    });
+}
+
+/// Has the user choose a folder. `done` hears on another thread which one it is, if any.
+pub fn pick_folder(title: &str, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    let title = HSTRING::from(title);
+    let_others_front();
+    aside("folder", move || {
+        // SAFETY: Plain COM calls on this thread; what Windows made is freed.
+        let pick = || unsafe {
+            let ask: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            ask.SetOptions(ask.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT)?;
+            ask.SetTitle(&title)?;
+            // Fails if the user wants none.
+            ask.Show(None)?;
+            Ok::<_, Error>(PathBuf::from(take(ask.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?)))
+        };
+        done(pick().ok());
     });
 }
 

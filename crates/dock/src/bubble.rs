@@ -134,6 +134,12 @@ pub struct Bubble {
     pointer: Option<(f32, f32)>,
     /// Where it came from: out of the bar, or from the end of the screen.
     home: (f32, f32),
+    /// Half its size there.
+    seed: (f32, f32),
+    /// It is the bar itself, grown: it stands on the bar's lower edge.
+    grown: bool,
+    /// The middle of the bar and half its width, and how far the bar has sunk out of sight.
+    bar: (f32, f32, f32),
     scale: f32,
     calm: bool,
     /// How much the springs are held back.
@@ -189,6 +195,9 @@ impl Default for Bubble {
             sliding: None,
             pointer: None,
             home: (0.0, HEIGHT / 2.0),
+            seed: SEED,
+            grown: false,
+            bar: (0.0, SEED.0, 0.0),
             scale: 1.0,
             calm: false,
             hold: 1.0,
@@ -202,6 +211,16 @@ impl Bubble {
     /// `hold`: how much the springs are held back.
     pub fn set_look(&mut self, scale: f32, calm: bool, hold: f32) {
         (self.scale, self.calm, self.hold) = (scale, calm, hold.max(STEADY));
+    }
+
+    /// Where the bar is now: its middle, half its width, and how far it has sunk.
+    pub fn stand_on(&mut self, bar: (f32, f32, f32)) {
+        self.bar = bar;
+    }
+
+    /// Whether it is the bar itself that has grown, and how far, from 0 to 1.
+    pub fn grown(&self) -> Option<f32> {
+        (self.on && self.grown).then(|| ((self.place[3].x - self.seed.1) / GAP).clamp(0.0, 1.0))
     }
 
     /// Whether a page is shown and not on its way back.
@@ -228,19 +247,29 @@ impl Bubble {
     pub fn show(&mut self, mut page: Page, home: f32, side: f32, picture: impl FnMut(&TextBlock) -> Option<Picture>) {
         let (wide, tall) = (page.size.0 / 2.0, page.size.1 / 2.0);
         let most = (side - EDGE - wide).max(0.0);
-        self.home = if page.aside { (side + 2.0 * SEED.0, -GAP - tall) } else { (home, HEIGHT / 2.0) };
+        // Out of another bubble it does not grow: that one was not the bar.
+        self.grown = page.grows && (self.grown || !self.on);
+        (self.home, self.seed) = if page.aside {
+            ((side + 2.0 * SEED.0, -GAP - tall), SEED)
+        } else if page.grows {
+            ((self.bar.0, HEIGHT / 2.0), (self.bar.1, HEIGHT / 2.0))
+        } else {
+            ((home, HEIGHT / 2.0), SEED)
+        };
         if !self.on {
-            snap(&mut self.place, [self.home.0, self.home.1, SEED.0, SEED.1]);
+            snap(&mut self.place, [self.home.0, self.home.1, self.seed.0, self.seed.1]);
             self.radius.snap(SEED_RADIUS);
             self.parts.clear();
             self.cursor_alpha.snap(0.0);
         }
         let middle = match page.over {
             _ if page.aside => most,
+            _ if page.grows => self.bar.0,
             Some(_) => home,
             None => 0.0,
         };
-        aim(&mut self.place, [middle.clamp(-most, most), -GAP - tall, wide, tall]);
+        let y = if page.grows { HEIGHT - tall } else { -GAP - tall };
+        aim(&mut self.place, [middle.clamp(-most, most), y, wide, tall]);
         self.radius.target = RADIUS;
 
         let keeps = page.keeps.is_some() && self.page.as_ref().is_some_and(|old| old.keeps == page.keeps);
@@ -378,13 +407,18 @@ impl Bubble {
         if self.page.take().is_none() {
             return;
         }
-        aim(&mut self.place, [self.home.0, self.home.1, SEED.0, SEED.1]);
+        aim(&mut self.place, [self.home.0, self.home.1, self.seed.0, self.seed.1]);
         self.radius.target = SEED_RADIUS;
         self.parts.iter_mut().for_each(|live| (live.leaving, live.alpha.target) = (true, 0.0));
         self.cursor_alpha.target = 0.0;
         self.wait = 0.0;
         (self.chosen, self.pressed, self.pointer, self.sliding, self.swiped) = (None, None, None, None, None);
         self.moving = true;
+    }
+
+    /// This part goes its own way from here.
+    pub fn lift(&mut self, id: PartId) {
+        self.parts.iter_mut().filter(|live| live.part.id == id).for_each(|live| live.alpha.snap(0.0));
     }
 
     /// Lets go of every picture: the graphics device is a new one.
@@ -427,10 +461,19 @@ impl Bubble {
             }
         }
         self.parts.retain(|live| !live.leaving || live.alpha.x > 0.004);
-        let [x, y, _, h] = self.place;
-        let back = (y.x - self.home.1).abs() < 7.0 && (x.x - x.target).abs() < 60.0;
-        if self.page.is_none() && back && (h.x - SEED.1).abs() < 5.0 {
-            (self.on, self.moving) = (false, false);
+        if self.grown {
+            // Whatever its height is on the way, it stands on the bar's lower edge.
+            (self.place[1].x, self.place[1].v) = (HEIGHT - self.place[3].x + self.bar.2, 0.0);
+        }
+        let [x, y, w, h] = self.place;
+        let back = if self.grown {
+            // It becomes the bar again, which nobody may see.
+            h.x - self.seed.1 < 0.3 && w.x - self.seed.0 < 0.5
+        } else {
+            (y.x - self.home.1).abs() < 7.0 && (x.x - x.target).abs() < 60.0 && (h.x - self.seed.1).abs() < 5.0
+        };
+        if self.page.is_none() && back {
+            (self.on, self.moving, self.grown) = (false, false, false);
             self.parts.clear();
             return false;
         }
@@ -471,8 +514,22 @@ impl Bubble {
         let alpha = self.cursor_alpha.x.clamp(0.0, 1.0);
         let (l, t) = self.corner();
         let [a, b, c, d] = self.cursor.map(|edge| edge.x * self.scale);
-        let (clip, _) = self.shape()?;
+        let clip = self.free()?;
         (alpha > 0.0).then_some(([l + a, t + b, l + c, t + d], clip, alpha))
+    }
+
+    /// The drop of glass around what is chosen while the bar is grown: where it is, and how
+    /// clear. It is not there before it has come out from behind the bar.
+    pub fn droplet(&self) -> Option<([f32; 4], f32)> {
+        let (rect @ [_, t, _, b], clip, alpha) = self.highlight()?;
+        let share = (b.min(clip[3]) - t.max(clip[1])) / (b - t).max(1.0);
+        Some((rect, alpha * ((share - 0.85) / 0.15).clamp(0.0, 1.0)))
+    }
+
+    /// Where its page can be seen, in pixels: not over what stands on the bar.
+    fn free(&self) -> Option<[f32; 4]> {
+        let ([l, t, r, b], _) = self.shape()?;
+        Some([l, t, r, if self.grown { b.min(self.bar.2 * self.scale) } else { b }])
     }
 
     /// How round it is, at 96 dpi.
@@ -482,7 +539,7 @@ impl Bubble {
 
     /// Everything on the page that is in sight, in the order it is drawn.
     pub fn parts(&self) -> impl Iterator<Item = Shown<'_>> {
-        let whole = self.shape().map_or([0.0; 4], |(rect, _)| rect);
+        let whole = self.free().unwrap_or_default();
         let ((l, t), half, s) = (self.corner(), self.half(), self.scale);
         let views = self
             .views()
@@ -880,6 +937,33 @@ impl Bubble {
 mod tests {
     use super::*;
     use crate::page::id;
+
+    #[test]
+    fn the_bar_itself_grows_and_is_the_bar_again() {
+        let mut bubble = Bubble::default();
+        bubble.stand_on((10.0, 200.0, 0.0));
+        let mut page = Page { size: (600.0, 300.0), grows: true, first: Some(id(1)), ..Page::default() };
+        page.put(1, [8.0, 8.0, 200.0, 240.0], Face::Area).does(|_| Then::Stay);
+        bubble.show(page, 0.0, 900.0, |_| None);
+        let shape = |bubble: &Bubble| bubble.shape().unwrap().0;
+        assert_eq!(shape(&bubble), [-190.0, 0.0, 210.0, HEIGHT], "nothing jumps");
+        assert_eq!(bubble.grown(), Some(0.0));
+        while bubble.step(0.006) {
+            assert!((shape(&bubble)[3] - HEIGHT).abs() < 0.01, "it never leaves the edge");
+            assert!(bubble.parts().all(|part| part.clip[3] <= 0.0), "nothing covers the icons");
+        }
+        assert_eq!(shape(&bubble), [-290.0, HEIGHT - 300.0, 310.0, HEIGHT]);
+        let (drop, alpha) = bubble.droplet().unwrap();
+        assert_eq!((drop, alpha > 0.999), ([-282.0, HEIGHT - 292.0, -90.0, HEIGHT - 60.0], true));
+        bubble.close();
+        let mut last = shape(&bubble);
+        while bubble.step(0.006) {
+            last = shape(&bubble);
+        }
+        assert!(!bubble.is_on());
+        let bar = [-190.0, 0.0, 210.0, HEIGHT];
+        assert!(last.iter().zip(bar).all(|(a, b)| (a - b).abs() < 2.0), "{last:?}");
+    }
 
     #[test]
     fn two_lists_of_a_page_scroll_each_on_its_own() {

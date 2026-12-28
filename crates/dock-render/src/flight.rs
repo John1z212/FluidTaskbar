@@ -62,6 +62,10 @@ impl FlightPicture {
         let view = device.view(&device.texture((w, h), Levels::Full(&levels), true)?)?;
         Ok(Self { view, size: (w as i32, h as i32), corner: 0.0 })
     }
+
+    pub(crate) fn view(&self) -> ID3D11ShaderResourceView {
+        self.view.clone()
+    }
 }
 
 pub struct FlightPainter {

@@ -17,7 +17,7 @@ use dock_system::{
     explorer::Bars,
     guard::{self, LAUNCH, RESTORE, WATCH},
     home::{data_dir, taskbar_backup},
-    log,
+    log, swipe,
     taskbar::{Taskbar, Trouble},
     thumbnails, toasts,
 };
@@ -89,6 +89,7 @@ fn restore() -> std::result::Result<(), Trouble> {
         Ok(()) => log!("guard: taskbar restored"),
         Err(e) => log!("guard: taskbar not restored: {e}"),
     }
+    swipe::give_back();
     result
 }
 

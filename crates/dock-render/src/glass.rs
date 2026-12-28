@@ -24,7 +24,7 @@ pub const MARGIN: f32 = 40.0;
 /// much smaller.
 const INSET: f32 = 7.0;
 /// The bar and the bubble run into each other when they are this near.
-const MELT: f32 = 24.0;
+pub const MELT: f32 = 24.0;
 /// The blur's radius without frost and with all of it.
 const CLEAR: f32 = 1.5;
 const FROSTED: f32 = 34.0;
@@ -53,6 +53,8 @@ pub struct GlassParams {
     pub drop_alpha: f32,
     /// The bubble that flows out of the bar, and the radius of its corners.
     pub bubble: Option<([f32; 4], f32)>,
+    /// How near they run into each other, at 96 dpi: `MELT`, or more than 0.
+    pub melt: f32,
     /// 1 at 96 dpi.
     pub scale: f32,
     pub skin: Skin,
@@ -99,7 +101,7 @@ impl GlassNumbers {
             scale: p.scale,
             bubble,
             bubble_radius,
-            melt: if p.bubble.is_some() { MELT * p.scale } else { 0.0 },
+            melt: if p.bubble.is_some() { p.melt * p.scale } else { 0.0 },
             shadow: p.skin[Slider::Shadow],
             rim: p.skin[Slider::Rim],
             tint: p.skin.tint.glass(),
@@ -417,6 +419,7 @@ mod tests {
             drop: [0.0; 4],
             drop_alpha: 0.0,
             bubble: None,
+            melt: MELT,
             scale: 1.0,
             skin: Skin::default(),
             stain: [0.0; 4],

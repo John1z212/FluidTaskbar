@@ -11,13 +11,15 @@ use windows::{
             Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             Direct3D11::*,
             DirectComposition::{
-                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+                DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCompositionCreateDevice, IDCompositionDevice,
+                IDCompositionTarget, IDCompositionVisual,
             },
             Dxgi::{Common::*, *},
         },
     },
     core::{Interface, Result},
 };
+use windows_numerics::Matrix3x2;
 
 /// A shader, compiled while building.
 macro_rules! code {
@@ -36,6 +38,8 @@ pub(crate) struct Surface {
     /// The chain is a new one that belongs this far below the top of the window, and takes
     /// the old one's place with its first frame.
     due: Option<f32>,
+    /// It is shown so many times as large as it is.
+    stretch: f32,
     composition: IDCompositionDevice,
     visual: IDCompositionVisual,
     // What DirectComposition shows lasts only as long as this does.
@@ -54,7 +58,7 @@ impl Surface {
             let visual = composition.CreateVisual()?;
             window.SetRoot(&visual)?;
             let (device, due) = (device.clone(), Some(top as f32));
-            Ok(Self { device, chain, target, size, due, composition, visual, _window: window })
+            Ok(Self { device, chain, target, size, due, stretch: 1.0, composition, visual, _window: window })
         }
     }
 
@@ -63,6 +67,14 @@ impl Surface {
     pub fn place(&mut self, top: i32, size: (u32, u32)) -> Result<()> {
         (self.chain, self.target) = chain(&self.device, size)?;
         (self.size, self.due) = (size, Some(top as f32));
+        Ok(())
+    }
+
+    /// Has another size from the next frame on, and takes up as much of the window as before.
+    pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
+        let stretch = self.stretch * self.size.0 as f32 / size.0 as f32;
+        self.place(0, size)?;
+        self.stretch = stretch;
         Ok(())
     }
 
@@ -83,6 +95,18 @@ impl Surface {
             if let Some(top) = self.due.take() {
                 self.visual.SetContent(&self.chain)?;
                 self.visual.SetOffsetY2(top)?;
+                if self.stretch != 1.0 {
+                    let by = self.stretch;
+                    self.visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                    self.visual.SetTransform2(&Matrix3x2 {
+                        M11: by,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: by,
+                        M31: 0.0,
+                        M32: 0.0,
+                    })?;
+                }
                 self.composition.Commit()?;
             }
         }
@@ -139,6 +163,8 @@ pub(crate) enum Reads {
     Mirrored,
     /// The same, and sharp also where they are drawn much narrower than high.
     Slanted,
+    /// The same as `Slanted`, and laid over what is there.
+    Laid,
     /// Nothing is past their edges, and what is drawn is laid over what is there.
     Over,
 }
@@ -160,10 +186,14 @@ pub(crate) struct Pen<N> {
 
 impl<N: Copy> Pen<N> {
     pub fn new(device: &Device, corner: &[u8], colour: &[u8], reads: Reads) -> Result<Self> {
-        let over = reads == Reads::Over;
-        let around = if over { D3D11_TEXTURE_ADDRESS_BORDER } else { D3D11_TEXTURE_ADDRESS_MIRROR };
+        let over = matches!(reads, Reads::Over | Reads::Laid);
+        let around = if reads == Reads::Over { D3D11_TEXTURE_ADDRESS_BORDER } else { D3D11_TEXTURE_ADDRESS_MIRROR };
         let sampler = D3D11_SAMPLER_DESC {
-            Filter: if reads == Reads::Slanted { D3D11_FILTER_ANISOTROPIC } else { D3D11_FILTER_MIN_MAG_MIP_LINEAR },
+            Filter: if matches!(reads, Reads::Slanted | Reads::Laid) {
+                D3D11_FILTER_ANISOTROPIC
+            } else {
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR
+            },
             MaxAnisotropy: 8,
             AddressU: around,
             AddressV: around,

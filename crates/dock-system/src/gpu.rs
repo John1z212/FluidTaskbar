@@ -162,6 +162,12 @@ impl Device {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: if data.is_empty() || drawn { D3D11_USAGE_DEFAULT } else { D3D11_USAGE_IMMUTABLE },
             BindFlags: bind as u32,
+            // Its smaller sizes are made from the first one once that is drawn.
+            MiscFlags: if drawn && data.is_empty() && count > 1 {
+                D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32
+            } else {
+                0
+            },
             ..Default::default()
         };
         let mut wide = size.0;

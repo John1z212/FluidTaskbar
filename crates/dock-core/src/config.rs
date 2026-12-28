@@ -8,6 +8,7 @@ use crate::{
     apps::Pin,
     file::{self, Object, Reader},
     flight::Style,
+    hidden::Hidden,
     options::Options,
     speech::Speech,
     start::StartLayout,
@@ -48,6 +49,47 @@ choices! {
     }
 }
 
+choices! {
+    /// Who shows all windows at once when the Windows key and Tab are pressed, and how.
+    WinTab {
+        Roots "roots" "Mọc từ icon" "Out of the icons",
+        Desk "desk" "Bàn nghiêng" "Desk",
+        Theatre "theatre" "Sân khấu" "Theatre",
+        Dome "dome" "Vòm" "Dome",
+        Water "water" "Mặt nước" "Water",
+        Tiles "tiles" "Gạch lật" "Tiles",
+        Hall "hall" "Hành lang" "Hallway",
+        Silk "silk" "Dải lụa" "Silk",
+        Line "line" "Dây phơi" "Clothesline",
+        Lamps "lamps" "Đèn trời" "Sky lanterns",
+        Planets "planets" "Hành tinh" "Planets",
+        Stars "stars" "Chòm sao" "Stars",
+        Lens "lens" "Mắt cá" "Fisheye",
+        Windows "windows" "Của Windows" "Windows' own",
+    }
+}
+
+choices! {
+    /// Who shows the windows when Alt and Tab are pressed, and how.
+    AltTab {
+        Tray "tray" "Dock mọc lên" "The dock grows",
+        Fan "fan" "Xòe quạt" "Fan",
+        Ring "ring" "Vòng xoay" "Carousel",
+        Stack "stack" "Xấp nghiêng" "Stack",
+        Cover "cover" "Lướt bìa" "Cover flow",
+        Drops "drops" "Giọt lỏng" "Drops",
+        Tunnel "tunnel" "Đường hầm" "Tunnel",
+        Spiral "spiral" "Xoắn ốc" "Spiral",
+        Wheel "wheel" "Đu quay" "Ferris wheel",
+        Film "film" "Cuộn phim" "Film",
+        Waves "waves" "Lướt sóng" "Waves",
+        Clock "clock" "Mặt đồng hồ" "Clock",
+        Flower "flower" "Hoa nở" "Flower",
+        Hole "hole" "Lỗ đen" "Black hole",
+        Windows "windows" "Của Windows" "Windows' own",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// `None` until the pins of the Windows taskbar were taken over.
@@ -57,6 +99,8 @@ pub struct Config {
     /// How windows go into the dock and come back.
     pub minimised: Style,
     pub win_key: WinKeyFor,
+    pub alt_tab: AltTab,
+    pub win_tab: WinTab,
     /// `None` until the pins of the Start of Windows were taken over.
     pub start: Option<StartLayout>,
     /// The programs that draw notifications in windows of their own, by the names of their
@@ -64,6 +108,8 @@ pub struct Config {
     pub frames: BTreeMap<String, bool>,
     /// Whether Start may offer to get Everything.
     pub offers: bool,
+    /// Nothing in these folders is found.
+    pub hidden: Hidden,
     pub options: Options,
     pub widgets: Widgets,
     pub zones: Zones,
@@ -89,9 +135,14 @@ impl Config {
             maximized: from.get(&all, "maximized", Maximized::read).unwrap_or_default(),
             minimised: from.get(&all, "minimised", Style::read).unwrap_or_default(),
             win_key: from.get(&all, "win_key", WinKeyFor::read).unwrap_or_default(),
+            alt_tab: from.get(&all, "alt_tab", AltTab::read).unwrap_or_default(),
+            win_tab: from.get(&all, "win_tab", WinTab::read).unwrap_or_default(),
             start: from.get(&all, "start", StartLayout::read),
             frames: read_frames(from.get(&all, "banner_apps", Value::as_object)),
             offers: from.get(&all, "offer_everything", Value::as_bool).unwrap_or(true),
+            hidden: Hidden::read(
+                from.list(&all, "hidden_folders", |folder| folder.as_str().map(String::from)).unwrap_or_default(),
+            ),
             options: Options::read(&from, &all),
             widgets: Widgets::read(&from, &all),
             zones: Zones::read(&from, &all),
@@ -106,18 +157,21 @@ impl Config {
     pub fn write(&self, before: &str) -> String {
         let mut all = Reader::default().all(before);
         // The last one is of a version in which others did not always see the dock.
-        ["banner_apps", "share", "offer_everything"].iter().for_each(|key| drop(all.remove(*key)));
+        ["banner_apps", "share", "offer_everything", "hidden_folders"].iter().for_each(|key| drop(all.remove(*key)));
         let mut put = |key: &str, value: Option<Value>| value.map(|value| all.insert(key.into(), value));
         put("pins", self.pins.as_ref().map(|pins| pins.iter().map(write_pin).collect()));
         put("hover", Some(self.hover.key().into()));
         put("maximized", Some(self.maximized.key().into()));
         put("minimised", Some(self.minimised.key().into()));
         put("win_key", Some(self.win_key.key().into()));
+        put("alt_tab", Some(self.alt_tab.key().into()));
+        put("win_tab", Some(self.win_tab.key().into()));
         put("language", Some(self.speech.key().into()));
         put("start", self.start.as_ref().map(StartLayout::write));
         let frames = (self.frames != read_frames(None)).then(|| json!(self.frames));
         put("banner_apps", frames);
         put("offer_everything", (!self.offers).then(|| false.into()));
+        put("hidden_folders", self.hidden.write());
         self.options.write(&mut all);
         self.widgets.write(&mut all);
         self.zones.write(&mut all);
@@ -182,8 +236,13 @@ mod tests {
 
     #[test]
     fn start_and_the_windows_key_are_remembered() {
-        let mut config =
-            Config { win_key: WinKeyFor::Windows, start: Some(StartLayout::default()), ..Config::default() };
+        let mut config = Config {
+            win_key: WinKeyFor::Windows,
+            alt_tab: AltTab::Windows,
+            win_tab: WinTab::Lens,
+            start: Some(StartLayout::default()),
+            ..Config::default()
+        };
         config.frames.insert("a.exe".into(), false);
         config.start.as_mut().unwrap().pin(&crate::apps::AppKey::new(Some("a"), ""));
         assert_eq!(Config::read(&config.write("")), (config, false));
@@ -196,6 +255,16 @@ mod tests {
         assert!(Config::default().offers);
         let config = Config { offers: false, ..Config::default() };
         assert_eq!(Config::read(&config.write("")), (config, false));
+    }
+
+    #[test]
+    fn hidden_folders_are_kept_and_a_wrong_one_is_skipped_alone() {
+        let config = Config::read(r#"{"hidden_folders": ["D:\\Phim\\", 7, "x"], "later": 1}"#).0;
+        assert_eq!(config.hidden.list(), [r"D:\Phim"]);
+        let text = config.write("{}");
+        assert_eq!(Config::read(&text).0.hidden, config.hidden);
+        // None is left: the key goes, too.
+        assert!(!Config::default().write(&text).contains("hidden_folders"));
     }
 
     #[test]

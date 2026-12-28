@@ -139,9 +139,11 @@ impl<P> Band<P> {
         }
     }
 
-    /// How far it is, if there is something to show. What has no end is full.
+    /// How far it is, if there is something to show. What has no end is full. Nothing done yet is
+    /// nothing to show: Spotify says so all the time.
     pub fn progress(&self) -> Option<(f32, State)> {
-        self.state.map(|state| (if state == State::Busy { 1.0 } else { self.along }, state))
+        let state = self.state.filter(|state| *state != State::Normal || self.along > 0.0)?;
+        Some((if state == State::Busy { 1.0 } else { self.along }, state))
     }
 }
 
@@ -196,5 +198,20 @@ mod tests {
         assert_eq!(band.progress(), Some((0.5, State::Failed)), "it stays red");
         band.hear(Said::State(State::of(0)));
         assert_eq!(band.progress(), None);
+    }
+
+    /// Spotify says that and nothing more, for as long as it runs.
+    #[test]
+    fn nothing_done_yet_is_nothing_to_show() {
+        let mut band = Band::<u32>::default();
+        band.hear(Said::Along(0.0));
+        assert_eq!(band.progress(), None);
+        band.hear(Said::State(State::of(2)));
+        assert_eq!(band.progress(), None);
+        band.hear(Said::Along(0.01));
+        assert_eq!(band.progress(), Some((0.01, State::Normal)), "a download begins");
+        band.hear(Said::Along(0.0));
+        band.hear(Said::State(State::of(4)));
+        assert_eq!(band.progress(), Some((0.0, State::Failed)), "it failed at once");
     }
 }

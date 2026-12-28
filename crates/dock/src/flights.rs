@@ -25,7 +25,8 @@ use dock_system::{
 };
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Graphics::Gdi::ClientToScreen,
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::*,
     },
@@ -34,7 +35,7 @@ use windows::{
 
 use crate::{
     bar::Frame,
-    news::{News, tell},
+    news::{News, OnCard, tell},
 };
 
 /// The corners Windows gives a window that stands free, at 96 dpi.
@@ -110,7 +111,7 @@ impl<T> Pictures<T> {
 }
 
 /// A window of the dock over the way of another one, which lets every click through.
-struct Pane(HWND);
+pub struct Pane(pub HWND);
 
 impl Drop for Pane {
     fn drop(&mut self) {
@@ -172,6 +173,11 @@ impl Flights {
     }
 
     /// Remembers where the window in use is.
+    /// See `Air::coming`.
+    pub fn coming(&self) -> Option<WindowId> {
+        self.air.coming()
+    }
+
     pub fn note(&mut self, front: WindowId) {
         if self.used.first() != Some(&front) {
             self.used.retain(|id| *id != front);
@@ -230,7 +236,7 @@ impl Flights {
             if let Some(picture) = seat.cover.as_ref().and_then(|cover| cover.try_recv().ok()) {
                 let (home, x, y) = (seat.home, seat.place.l, seat.place.t);
                 let rect = Rect { l: home.l - x, t: home.t - y, r: home.r - x, b: home.b - y };
-                seat.lent.put(picture, Place { window: *window, rect, alpha: 1.0 });
+                seat.lent.put(picture, Place::whole(*window, rect));
                 seat.cover = None;
             }
         }
@@ -463,42 +469,100 @@ fn meets(window: Rect, monitor: Rect) -> bool {
 }
 
 /// Lies at `place`, right below the window `under`.
-fn pane(place: Rect, under: HWND) -> Result<Pane> {
-    // SAFETY: A class name that outlives the call and a window procedure that lives as long as the
-    // program. A class that exists already is simply used again.
-    unsafe {
-        let instance = GetModuleHandleW(None)?.into();
-        let class = own_name("TaskbarDockFlight");
-        let name = PCWSTR(class.as_ptr());
-        let known =
-            WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: instance, lpszClassName: name, ..Default::default() };
-        RegisterClassW(&known);
-        let quiet = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-        let through = quiet | WS_EX_TRANSPARENT | WS_EX_LAYERED;
-        let pane = Pane(CreateWindowExW(
-            through,
-            name,
-            w!("FluidTaskbar"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(instance),
-            None,
-        )?);
-        SetLayeredWindowAttributes(pane.0, COLORREF(0), 255, LWA_ALPHA)?;
+pub fn pane(place: Rect, under: HWND) -> Result<Pane> {
+    let pane = Pane::new()?;
+    pane.put(place, under)?;
+    Ok(pane)
+}
+
+impl Pane {
+    /// Shows it at `place`, right below the window `under`.
+    pub fn put(&self, place: Rect, under: HWND) -> Result<()> {
         let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        SetWindowPos(pane.0, Some(under), place.l, place.t, place.width(), place.height(), flags)?;
-        Ok(pane)
+        // SAFETY: This thread's own live window. `under` only orders it.
+        unsafe { SetWindowPos(self.0, Some(under), place.l, place.t, place.width(), place.height(), flags) }
+    }
+
+    /// Whether it hears clicks instead of letting them through.
+    pub fn catch(&self, on: bool) {
+        // SAFETY: As above.
+        unsafe {
+            let style = GetWindowLongPtrW(self.0, GWL_EXSTYLE);
+            let through = WS_EX_TRANSPARENT.0 as isize;
+            SetWindowLongPtrW(self.0, GWL_EXSTYLE, if on { style & !through } else { style | through });
+        }
+    }
+
+    pub fn hide(&self) {
+        // SAFETY: As above.
+        let _ = unsafe { ShowWindow(self.0, SW_HIDE) };
+    }
+
+    /// Not shown yet. Takes some milliseconds.
+    pub fn new() -> Result<Self> {
+        // SAFETY: A class name that outlives the call and a window procedure that lives as long as the
+        // program. A class that exists already is simply used again.
+        unsafe {
+            let instance = GetModuleHandleW(None)?.into();
+            let class = own_name("TaskbarDockFlight");
+            let name = PCWSTR(class.as_ptr());
+            let known = WNDCLASSW {
+                lpfnWndProc: Some(procedure),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hInstance: instance,
+                lpszClassName: name,
+                ..Default::default()
+            };
+            RegisterClassW(&known);
+            let quiet = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let through = quiet | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+            let pane = Pane(CreateWindowExW(
+                through,
+                name,
+                w!("FluidTaskbar"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?);
+            SetLayeredWindowAttributes(pane.0, COLORREF(0), 255, LWA_ALPHA)?;
+            Ok(pane)
+        }
     }
 }
 
 extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // SAFETY: Passes on exactly what Windows sent.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    match msg {
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEMOVE => {
+            let mut at = POINT { x: (lparam.0 & 0xffff) as i16 as i32, y: (lparam.0 >> 16 & 0xffff) as i16 as i32 };
+            // SAFETY: A live window and a valid point.
+            let _ = unsafe { ClientToScreen(hwnd, &mut at) };
+            tell(News::Card(
+                match msg {
+                    WM_LBUTTONDOWN => OnCard::Click,
+                    WM_MBUTTONDOWN => OnCard::Close,
+                    _ => OnCard::Look,
+                },
+                (at.x, at.y),
+            ));
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // This one has the point on the screen already.
+            let at = ((lparam.0 & 0xffff) as i16 as i32, (lparam.0 >> 16 & 0xffff) as i16 as i32);
+            tell(News::Card(OnCard::Wheel((wparam.0 >> 16) as i16), at));
+            LRESULT(0)
+        }
+        // The keyboard stays where it is.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // SAFETY: Passes on exactly what Windows sent.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 #[cfg(test)]

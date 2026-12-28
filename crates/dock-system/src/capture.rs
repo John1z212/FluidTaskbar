@@ -1,7 +1,7 @@
 //! The live picture behind the dock, by DXGI desktop duplication.
 
 use std::{
-    mem::size_of,
+    mem::{replace, size_of},
     slice,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -37,6 +37,9 @@ use crate::{
 const ACQUIRE_MS: u32 = 500;
 /// A duplication that failed sooner than this did not really work.
 const SETTLED: Duration = Duration::from_secs(1);
+/// Between two pictures while the whole screen moves, see `Capture::sweep`. For each of them
+/// Windows misses a beat of the screen.
+const SWEEPS: Duration = Duration::from_millis(66);
 /// The mip level the fingerprint is made of: 4 by 4 pixels in one.
 const PRINT_LEVEL: u32 = 2;
 /// After so many failures in a row the screen is captured without the helper.
@@ -91,6 +94,7 @@ fn fingerprint(data: &[u8], pitch: usize, width: usize) -> u64 {
 struct State {
     region: Rect,
     paused: bool,
+    swept: bool,
     stopped: bool,
     retry: bool,
     latest: Option<Backdrop>,
@@ -139,7 +143,7 @@ impl Capture {
         dock: &[HWND],
         on: impl Fn(CaptureEvent) + Send + 'static,
     ) -> Result<Self> {
-        let state = State { region, paused: false, stopped: false, retry: false, latest: None };
+        let state = State { region, paused: false, swept: false, stopped: false, retry: false, latest: None };
         let shared = Arc::new(Shared { state: state.into(), changed: Condvar::new(), hurry: false.into() });
         let mut worker = Worker {
             shared: shared.clone(),
@@ -168,6 +172,13 @@ impl Capture {
     /// Lets go of the screen while nobody sees it: locked, or the monitor is off.
     pub fn pause(&self, on: bool) {
         self.0.set(|state| state.paused = on);
+    }
+
+    /// Whether windows as large as the screen fly over it. As long as somebody follows the screen,
+    /// Windows makes a copy of all of it for every frame, which then costs the card more than all
+    /// the rest; so the glass only asks now and then what lies below it.
+    pub fn sweep(&self, on: bool) {
+        self.0.set(|state| state.swept = on);
     }
 
     pub fn set_region(&self, region: Rect) {
@@ -204,11 +215,11 @@ struct Worker {
 
 impl Worker {
     fn run(&mut self) {
-        while let Some(region) = self.wait_for_work() {
+        while let Some((region, swept)) = self.wait_for_work() {
             let opened = Instant::now();
-            let result = self.open(region).and_then(|session| {
+            let result = self.open(region, swept).and_then(|session| {
                 self.health.opened().into_iter().for_each(|event| self.tell(event));
-                self.follow(session, region)
+                self.follow(session, region, swept)
             });
             let Err(e) = result else { continue };
             // It may be the reason, and a new one costs little.
@@ -234,11 +245,12 @@ impl Worker {
         }
     }
 
-    fn open(&mut self, region: Rect) -> Result<Session> {
+    fn open(&mut self, region: Rect, swept: bool) -> Result<Session> {
         if self.below.is_none() && self.unhelped < UNHELPED {
             self.below = Some(Below::new(&self.dock).inspect_err(|_| self.count_unhelped())?);
         }
-        Session::open(&self.viewer, self.monitor, region)
+        // Without the helper there is no other way to see.
+        Session::open(&self.viewer, self.monitor, region, !swept || self.below.is_none())
     }
 
     /// The helper could not start or see. Without it the dock itself would be in
@@ -252,10 +264,10 @@ impl Worker {
     }
 
     /// Sleeps while paused. `None` once it should end.
-    fn wait_for_work(&self) -> Option<Rect> {
+    fn wait_for_work(&self) -> Option<(Rect, bool)> {
         let idle = |state: &mut State| !state.stopped && state.paused;
         let state = self.shared.changed.wait_while(self.shared.state(), idle).unwrap_or_else(PoisonError::into_inner);
-        (!state.stopped).then_some(state.region)
+        (!state.stopped).then_some((state.region, state.swept))
     }
 
     fn tell(&self, event: CaptureEvent) {
@@ -265,19 +277,29 @@ impl Worker {
     }
 
     /// Reports new pictures until something else is wanted or capturing fails.
-    fn follow(&mut self, mut session: Session, region: Rect) -> Result<()> {
-        let mut last = None;
+    fn follow(&mut self, mut session: Session, region: Rect, swept: bool) -> Result<()> {
+        let (mut last, mut first) = (None, true);
         loop {
+            let other = |state: &State| state.stopped || state.paused || (state.region, state.swept) != (region, swept);
+            if session.output.is_none() && !replace(&mut first, false) {
+                let state = self.shared.state();
+                let wait = self.shared.changed.wait_timeout_while(state, SWEEPS, |state| !other(state));
+                if other(&wait.unwrap_or_else(PoisonError::into_inner).0) {
+                    return Ok(());
+                }
+            }
             // Windows gathers all changes until the next picture is taken, so waiting here loses
             // nothing and costs nothing.
-            if let Some(wait) = self.pace.wait(Instant::now(), self.below.is_none() && self.shared.hurry.load(Relaxed))
+            let hurry = self.below.is_none() && self.shared.hurry.load(Relaxed);
+            if session.output.is_some()
+                && let Some(wait) = self.pace.wait(Instant::now(), hurry)
             {
                 thread::sleep(wait);
             }
-            let touched = session.next()?;
+            let (touched, screen) = session.next()?;
             // Before the lock, as it takes a while. The dock is never in these.
-            let pixels = match (&mut self.below, &touched) {
-                (Some(helper), Some(_)) => match helper.look(region) {
+            let pixels = match &mut self.below {
+                Some(helper) if touched => match helper.look(region) {
                     Ok(pixels) => {
                         self.unhelped = 0;
                         Some(pixels)
@@ -290,15 +312,15 @@ impl Worker {
                 _ => None,
             };
             let mut state = self.shared.state();
-            if state.stopped || state.paused || state.region != region {
+            if other(&state) {
                 return Ok(());
             }
-            let Some(screen) = touched else {
+            if !touched {
                 // A video elsewhere on the screen is no reason to look all the time.
                 self.pace.missed(Instant::now());
                 continue;
-            };
-            state.latest = Some(session.copy(&screen, pixels));
+            }
+            state.latest = Some(session.copy(screen.as_ref(), pixels));
             drop(state);
             // Only pictures that differ from the one before count. This also keeps the glass from
             // setting itself off: Windows may report the dock's own frames as changes, but the
@@ -320,7 +342,8 @@ struct Session {
     /// A device of its own: while it waits for the screen to change, Windows keeps it locked,
     /// and whoever draws with it would have to wait too.
     device: Device,
-    output: IDXGIOutputDuplication,
+    /// `None` if it only asks what lies below the dock.
+    output: Option<IDXGIOutputDuplication>,
     /// The region, measured from the monitor's corner.
     region: Rect,
     picture: ID3D11Texture2D,
@@ -338,7 +361,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(viewer: &Device, monitor: isize, region: Rect) -> Result<Self> {
+    fn open(viewer: &Device, monitor: isize, region: Rect, follows: bool) -> Result<Self> {
         let device = viewer.sibling()?;
         // SAFETY: Plain calls on live objects.
         let (about, output) = unsafe {
@@ -351,7 +374,8 @@ impl Session {
             return Err(E_NOTIMPL.into());
         }
         // SAFETY: As above.
-        let output = unsafe { output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device.d3d)? };
+        let follow = || unsafe { output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device.d3d) };
+        let output = follows.then(follow).transpose()?;
         let (x, y) = (about.DesktopCoordinates.left, about.DesktopCoordinates.top);
         let size = (region.width() as u32, region.height() as u32);
         let print_size = ((size.0 >> PRINT_LEVEL).max(1), (size.1 >> PRINT_LEVEL).max(1));
@@ -383,45 +407,44 @@ impl Session {
         })
     }
 
-    /// Waits for the next change of the screen. Gives the screen if the change reaches into the
-    /// region.
-    fn next(&mut self) -> Result<Option<ID3D11Texture2D>> {
+    /// Waits for the next change of the screen. Whether it reaches into the region, and the screen
+    /// if this follows it.
+    fn next(&mut self) -> Result<(bool, Option<ID3D11Texture2D>)> {
+        let Some(output) = &self.output else { return Ok((true, None)) };
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut screen = None;
         // SAFETY: The outputs are valid; a held frame is given back first.
         unsafe {
             if std::mem::take(&mut self.held) {
-                self.output.ReleaseFrame()?;
+                output.ReleaseFrame()?;
             }
-            match self.output.AcquireNextFrame(ACQUIRE_MS, &mut info, &mut screen) {
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            match output.AcquireNextFrame(ACQUIRE_MS, &mut info, &mut screen) {
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok((false, None)),
                 other => other?,
             }
         }
         self.held = true;
         // Only the pointer moved, or the black picture a new duplication can start with.
         if info.LastPresentTime == 0 || !(self.whole || self.touched(info.TotalMetadataBufferSize as usize)?) {
-            return Ok(None);
+            return Ok((false, None));
         }
         self.whole = false;
-        screen.map(|screen| screen.cast()).transpose()
+        Ok((screen.is_some(), screen.map(|screen| screen.cast()).transpose()?))
     }
 
     /// Whether the change, which takes so many bytes to describe, reaches into the region.
     fn touched(&mut self, bytes: usize) -> Result<bool> {
         const RECTS: usize = size_of::<RECT>();
         const MOVES: usize = size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-        if bytes == 0 {
-            return Ok(true);
-        }
+        let Some(output) = self.output.as_ref().filter(|_| bytes > 0) else { return Ok(true) };
         self.moves.resize(bytes / MOVES + 1, Default::default());
         self.dirty.resize(bytes / RECTS + 1, Default::default());
         let (mut moved, mut drawn) = (0, 0);
         // SAFETY: Both lists have room for all of it, whichever kind it is.
         unsafe {
             let room = |count: usize, one: usize| (count * one) as u32;
-            self.output.GetFrameMoveRects(room(self.moves.len(), MOVES), self.moves.as_mut_ptr(), &mut moved)?;
-            self.output.GetFrameDirtyRects(room(self.dirty.len(), RECTS), self.dirty.as_mut_ptr(), &mut drawn)?;
+            output.GetFrameMoveRects(room(self.moves.len(), MOVES), self.moves.as_mut_ptr(), &mut moved)?;
+            output.GetFrameDirtyRects(room(self.dirty.len(), RECTS), self.dirty.as_mut_ptr(), &mut drawn)?;
         }
         let moved = self.moves[..moved as usize / MOVES].iter().map(|moved| moved.DestinationRect);
         let mut all = self.dirty[..drawn as usize / RECTS].iter().copied().chain(moved);
@@ -430,7 +453,7 @@ impl Session {
 
     /// Takes the region out of `screen`, or `pixels` if there are any. The picture is complete once
     /// `fingerprint` has answered.
-    fn copy(&mut self, screen: &ID3D11Texture2D, pixels: Option<&[u8]>) -> Backdrop {
+    fn copy(&mut self, screen: Option<&ID3D11Texture2D>, pixels: Option<&[u8]>) -> Backdrop {
         self.copies.rotate_left(1);
         let (copy, seen) = &self.copies[0];
         let [left, top, right, bottom] = [self.region.l, self.region.t, self.region.r, self.region.b].map(|v| v as u32);
@@ -439,11 +462,13 @@ impl Session {
         // SAFETY: Textures of this device; `area` lies within the monitor, and `pixels` has all rows
         // of the region without gaps.
         unsafe {
-            match pixels {
-                Some(pixels) => {
+            match (pixels, screen) {
+                (Some(pixels), _) => {
                     ctx.UpdateSubresource(&self.picture, 0, None, pixels.as_ptr().cast(), (right - left) * 4, 0)
                 }
-                None => ctx.CopySubresourceRegion(&self.picture, 0, 0, 0, 0, screen, 0, Some(&area)),
+                (None, Some(screen)) => ctx.CopySubresourceRegion(&self.picture, 0, 0, 0, 0, screen, 0, Some(&area)),
+                // Not without a helper or somebody who follows the screen.
+                (None, None) => {}
             }
             ctx.CopySubresourceRegion(copy, 0, 0, 0, 0, &self.picture, 0, None);
             ctx.GenerateMips(&self.mips);
@@ -478,9 +503,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.held {
+        if let Some(output) = self.output.as_ref().filter(|_| self.held) {
             // SAFETY: A frame is held, so it can be given back.
-            let _ = unsafe { self.output.ReleaseFrame() };
+            let _ = unsafe { output.ReleaseFrame() };
         }
     }
 }

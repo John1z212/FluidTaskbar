@@ -227,6 +227,12 @@ impl Air {
         self.stage(window, Flying).is_some()
     }
 
+    /// The window that is on its way back and is not there yet: the last one asked for.
+    pub fn coming(&self) -> Option<WindowId> {
+        let comes = |t: &&Trip| t.opening && matches!(t.stage, Reading | Leaving | Flying);
+        self.trips.iter().rev().find(comes).map(|t| t.window)
+    }
+
     /// Whether a picture is still wanted, and if so whether for the way back.
     pub fn waits(&self, window: WindowId) -> Option<bool> {
         self.stage(window, Reading).map(|t| t.opening)
@@ -305,6 +311,23 @@ mod tests {
         assert!((0.3..0.7).contains(&air.alpha(A)), "{}", air.alpha(A));
         assert_eq!(air.step(FADE, |_| Seen::Open), [Drop(A)]);
         assert!(air.is_empty());
+    }
+
+    #[test]
+    fn who_changes_their_mind_sees_it_turn_round() {
+        let mut air = down();
+        assert_eq!(air.coming(), None, "it goes away");
+        air.ask(A, true, true);
+        assert_eq!(air.coming(), Some(A));
+        air.ask(B, true, true);
+        assert_eq!(air.coming(), Some(B), "the last one counts");
+        air.ask(B, false, true);
+        assert_eq!(air.coming(), Some(A));
+        assert_eq!(air.ask(A, false, true), [Turn(A)]);
+        assert_eq!(air.coming(), None);
+        air.ask(A, true, true);
+        air.over(A);
+        assert_eq!(air.coming(), None, "it is there");
     }
 
     #[test]

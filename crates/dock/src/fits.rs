@@ -246,7 +246,7 @@ fn pages(content: &mut Content, full: bool, wide: &mut dyn FnMut(&str, f32, u16)
     (content.shelf.known.links.wifi, content.shelf.known.links.bluetooth) = (Some(true), Some(false));
     content.shelf.wrong = false;
     // Every page of the settings, and with everything open that can be.
-    for tab in [Tab::Look, Tab::Dock, Tab::Icons, Tab::Motion, Tab::System] {
+    for tab in [Tab::Look, Tab::Dock, Tab::Icons, Tab::Switch, Tab::Motion, Tab::System] {
         content.go_to(tab, 0);
         all.push((format!("settings {tab:?} {what}"), content.settings_page(wide)));
         for button in ["Đưa về mặc định", "Reset all settings", "Nâng cao", "Advanced"] {

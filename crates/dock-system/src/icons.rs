@@ -5,12 +5,13 @@ use std::{
     collections::{HashMap, VecDeque},
     env::current_exe,
     ffi::c_void,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Write},
     mem::size_of,
     process::{Child, Command, Stdio},
     slice,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread,
@@ -86,7 +87,7 @@ impl Order {
     fn load(&self) -> Option<Icon> {
         self.open.iter().find_map(|open| {
             let part = resource(open).and_then(|(file, n)| load_part(file, n, self.exact, self.grows));
-            part.or_else(|| load(&find(self.place.as_deref(), open).ok()?, self.exact, self.grows))
+            part.or_else(|| load(&find(self.place.as_deref(), open).ok()?, self.exact, self.grows, is_program(open)))
         })
     }
 }
@@ -123,12 +124,13 @@ fn load_part(file: &str, n: i32, side: u32, grows: bool) -> Option<Icon> {
     Some(Icon { exact: one(side)?, large: if grows { one(side * LARGER) } else { None } })
 }
 
-fn load(item: &IShellItemImageFactory, side: u32, grows: bool) -> Option<Icon> {
-    let exact = image(item, side).ok()?;
+fn load(item: &IShellItemImageFactory, side: u32, grows: bool, program: bool) -> Option<Icon> {
+    let image = |side| image(item, side, program).ok();
+    let exact = image(side)?;
     let large = grows.then(|| {
         // An app without a large icon has the small one in the middle of nothing.
         let sizes = [side * LARGER, 48].into_iter();
-        let mut large = sizes.filter_map(|side| image(item, side).ok()).filter(|p| filled(p) >= 0.7 * filled(&exact));
+        let mut large = sizes.filter_map(image).filter(|p| filled(p) >= 0.7 * filled(&exact));
         large.next().unwrap_or_else(|| exact.clone())
     });
     Some(Icon { exact, large })
@@ -149,13 +151,61 @@ fn patient<T>(ask: impl Fn() -> Result<T>) -> Result<T> {
     ask()
 }
 
-fn image(item: &IShellItemImageFactory, side: u32) -> Result<Pixels> {
+/// Whether this is called like something that has an icon of its own.
+fn is_program(open: &str) -> bool {
+    let open = open.to_lowercase();
+    open.starts_with("shell:appsfolder\\") || open.ends_with(".exe") || open.ends_with(".lnk")
+}
+
+/// The icon of an item in this size. While much is asked of Windows, it now and then has the white
+/// page for a program, and the right icon a moment later.
+fn image(item: &IShellItemImageFactory, side: u32, program: bool) -> Result<Pixels> {
     let size = SIZE { cx: side as i32, cy: side as i32 };
-    // SAFETY: `Owned` frees the bitmap.
-    let bitmap: Owned<HBITMAP> = patient(|| unsafe { item.GetImage(size, SIIGBF_ICONONLY).map(|it| Owned::new(it)) })?;
-    let mut pixels = rows(*bitmap);
-    multiply(&mut pixels.bgra);
-    Ok(pixels)
+    let ask = || {
+        // SAFETY: `Owned` frees the bitmap.
+        let bitmap: Owned<HBITMAP> = unsafe { item.GetImage(size, SIIGBF_ICONONLY).map(|it| Owned::new(it)) }?;
+        let mut pixels = rows(*bitmap);
+        multiply(&mut pixels.bgra);
+        Ok(pixels)
+    };
+    if !program {
+        return patient(ask);
+    }
+    let own = patient(|| ask().and_then(|icon| if is_page(&icon) { Err(E_PENDING.into()) } else { Ok(icon) }));
+    // The page is better than nothing.
+    own.or_else(|_| patient(ask))
+}
+
+/// Whether this is the white page Windows shows for a file no program is for.
+fn is_page(icon: &Pixels) -> bool {
+    /// By its side.
+    static PAGES: Mutex<Vec<(u32, u64)>> = Mutex::new(vec![]);
+    let print = |icon: &Pixels| {
+        let mut hasher = DefaultHasher::new();
+        icon.bgra.hash(&mut hasher);
+        hasher.finish()
+    };
+    let load = |side| {
+        // SAFETY: Plain calls; the list is freed. The file need not be there.
+        let item: IShellItemImageFactory = unsafe {
+            let list = SHSimpleIDListFromPath(w!("C:\\page.of no kind"));
+            let item = SHCreateItemFromIDList(list);
+            CoTaskMemFree(Some(list.cast()));
+            item.ok()?
+        };
+        image(&item, side, false).ok()
+    };
+    let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = pages.iter().find(|(side, _)| *side == icon.width).map(|(_, page)| *page);
+    let page = known.or_else(|| {
+        let [page, again] = [print(&load(icon.width)?), print(&load(icon.width)?)];
+        // Kept for good, so not what Windows only says while it is busy.
+        if page == again {
+            pages.push((icon.width, page));
+        }
+        Some(again)
+    });
+    page == Some(print(icon))
 }
 
 /// Loads the wide icons of Start in a program of its own: only its end gives back what Windows
@@ -690,6 +740,22 @@ mod tests {
         };
         serve(&asked, (Duration::ZERO, Duration::from_millis(1)), load, |_, _| (), rest);
         assert_eq!(done.into_inner(), [2, 1, 0, 3, 0, 3]);
+    }
+
+    #[test]
+    fn a_program_is_not_shown_as_the_white_page() {
+        // SAFETY: Only this test's thread.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        assert!(is_program("shell:AppsFolder\\some.app") && is_program("C:\\A.EXE") && !is_program("C:\\a.txt"));
+        // A file of no kind has it.
+        let file = std::env::temp_dir().join(format!("dock-{}.of no kind", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let item = find(None, file.to_str().unwrap()).unwrap();
+        // Windows may be busy while it draws this one, too. What it is compared with must be right.
+        assert!((0..3).any(|_| is_page(&image(&item, 70, false).unwrap())));
+        std::fs::remove_file(&file).unwrap();
+        let explorer = find(None, "C:\\Windows\\explorer.exe").unwrap();
+        assert!((0..50).all(|_| !is_page(&image(&explorer, 70, true).unwrap())));
     }
 
     #[test]

@@ -17,6 +17,7 @@ use dock_core::{
     options::{Slider, Toggle},
     row::{Fit, ItemKey, Part, row},
     signs::Sign,
+    switch::Used,
     taskband::{Band, State},
     tray::{Click, Key},
     widgets::{Detail, Place, Widget},
@@ -49,7 +50,7 @@ use crate::{
     page::{BRASS, INK, LINE, SOFT},
     panels::{Panel, Panels},
     scene::{Placed, Scene, Tone},
-    settings::Settings,
+    settings::{Settings, Tab},
     shelf::Shelf,
     sources::OWN,
     sources::later,
@@ -103,8 +104,12 @@ pub struct Wants {
     /// Show the taskbar of Windows for a while.
     pub peek: bool,
     pub quit: bool,
+    /// Go to this window, which was clicked on the tray.
+    pub window: Option<WindowId>,
     /// Draw a frame.
     pub frame: bool,
+    /// Open the settings here, although nothing on the dock was clicked.
+    pub settings: Option<Tab>,
 }
 
 pub struct Content {
@@ -114,6 +119,7 @@ pub struct Content {
     reader: WindowReader,
     /// The window of another program that is in use; 0 for none.
     pub front: Option<WindowId>,
+    pub used: Used,
     attention: Vec<WindowId>,
     /// What the programs told about their windows.
     pub bands: HashMap<WindowId, Band<Cover>>,
@@ -164,6 +170,7 @@ impl Content {
             apps,
             reader: WindowReader::default(),
             front: None,
+            used: Used::default(),
             attention: Vec::new(),
             bands: HashMap::new(),
             starting: HashMap::new(),
@@ -233,6 +240,7 @@ impl Content {
         // Windows says "none" as well while the keyboard belongs to the dock itself.
         if id != 0 || front().is_some() {
             self.front = Some(id);
+            self.used.came_to_front(id);
         }
         self.attention.retain(|id| Some(*id) != self.front);
         self.is_new(id)
@@ -350,6 +358,11 @@ impl Content {
     /// Brings a window to the front, out of its icon if it is minimised.
     pub fn bring(&mut self, id: WindowId) {
         if is_minimised(id) { self.wishes.push((id, true)) } else { switch_to(id) }
+    }
+
+    /// All windows on the dock.
+    pub fn windows(&self) -> Vec<WindowId> {
+        self.apps.list().iter().flat_map(|app| &app.windows).copied().collect()
     }
 
     /// The window that a click on `key` would minimise or bring back.

@@ -24,6 +24,7 @@ use dock_system::{
     actions::offers,
     clipboard::clipboard_text,
     drop::carry,
+    keys::KeySignal,
     recent::{JumpList, jump_list},
     thumbnails::Thumbnails,
     window_list::{double_click, front_process, title},
@@ -39,6 +40,7 @@ use crate::{
     },
     news::{News, tell},
     page::{Does, Face, INK, Page, Then, id},
+    switcher::Tray,
     text_field::TextField,
     widgets::{Room, hint},
 };
@@ -95,6 +97,8 @@ pub enum Panel {
     Drawer,
     /// The widgets that are not.
     Store,
+    /// The windows to choose from with Alt and Tab.
+    Switch,
 }
 
 /// What the bubble's own window heard.
@@ -144,6 +148,7 @@ struct Tip {
 pub struct Panels {
     pub bubble: Bubble,
     pub open: Option<Panel>,
+    pub tray: Option<Tray>,
     /// Half the width of the screen, and how high a bubble can be, at 96 dpi.
     side: f32,
     pub tall: f32,
@@ -178,6 +183,7 @@ impl Default for Panels {
         Self {
             bubble: Bubble::default(),
             open: None,
+            tray: None,
             side: 960.0,
             tall: 900.0,
             hovered: None,
@@ -205,6 +211,11 @@ impl Panels {
         self.bubble.set_look(scale, calm, hold);
     }
 
+    /// How large a page can be, at 96 dpi.
+    pub fn room(&self) -> (f32, f32) {
+        ((self.side - EDGE) * 2.0, self.tall)
+    }
+
     /// The graphics device is a new one: nothing can be shown until it is made again.
     pub fn forget(&mut self) {
         self.bubble.gone();
@@ -223,6 +234,8 @@ impl Panels {
             Panel::Windows { passing, .. } => !passing,
             // It comes without having been asked for.
             Panel::Banner => self.answers.is_some(),
+            // Alt has to come up in the window that is in use.
+            Panel::Switch => false,
             _ => true,
         })
     }
@@ -329,6 +342,9 @@ impl Content {
         if self.shows_widgets() {
             self.ready_covers(sprites);
         }
+        if self.panels.open == Some(Panel::Switch) {
+            self.lay_tray(thumbnails);
+        }
         let Some(page) = self.page(sprites, thumbnails) else {
             // Nothing is left to show.
             return if self.panels.open.is_some() {
@@ -343,6 +359,7 @@ impl Content {
         let home = page.over.as_ref().unwrap_or(home);
         let home = self.scene.middle_of(home).unwrap_or(0.0);
         let (scale, panels) = (self.scale, &mut self.panels);
+        panels.bubble.stand_on(self.scene.widest());
         panels.bubble.show(page, home, panels.side, |text| sprites.text(text, scale).ok());
         // It would stand in the way of the bubble.
         let tip = &mut panels.tip.alpha;
@@ -389,6 +406,7 @@ impl Content {
             Panel::Widget(widget) => self.widget_page(*widget, &mut width)?,
             Panel::Drawer => self.tray_page(&mut width),
             Panel::Store => self.store_page(&mut width),
+            Panel::Switch => self.panels.tray.as_ref()?.page(&mut width),
         })
     }
 
@@ -407,6 +425,9 @@ impl Content {
                 let shows = bubble.pointer(at);
                 self.panels.slid |= shows && bubble.sliding().is_some();
                 self.wants.frame |= shows;
+                if let Some(tray) = &mut self.panels.tray {
+                    self.panels.typed |= tray.point(|part| bubble.is_over(part));
+                }
                 let block = bubble.dragged_block();
                 if let Some(file) = bubble.take_carried() {
                     // SAFETY: Whoever carries the file has the pointer from now on.
@@ -419,6 +440,12 @@ impl Content {
                 None
             }
             PanelNews::Button { down, right } => bubble.press(down, right),
+            PanelNews::Wheel(notches) if let Some(tray) = &mut self.panels.tray => {
+                if let Some(turn) = tray.wheel((notches * 120.0) as i16) {
+                    tell(News::Key(KeySignal::Switch(turn)));
+                }
+                None
+            }
             PanelNews::Wheel(notches) => {
                 self.wants.frame |= bubble.wheel(notches);
                 None
@@ -693,7 +720,8 @@ impl Content {
         self.put_tip(quads, middle, top);
         let (bubble, scale) = (&self.panels.bubble, self.scale);
         let place = |[l, t, r, b]: [f32; 4]| [l + middle, t + top, r + middle, b + top];
-        if let Some((rect, clip, alpha)) = bubble.highlight() {
+        // On the tray it is a drop of glass, see `Bar::draw`.
+        if let Some((rect, clip, alpha)) = bubble.highlight().filter(|_| bubble.grown().is_none()) {
             let look = Look::Block { radius: bubble.roundness() * scale, colour: HIGHLIGHT };
             quads.push(Quad { rect: place(rect), clip: Some(place(clip)), alpha, look });
         }
@@ -761,7 +789,7 @@ pub fn look(
 ) -> Option<(Look, [f32; 4])> {
     let [l, t, r, b] = rect;
     let look = match face {
-        Face::Area | Face::Window(_) | Face::Icon(_) => return None,
+        Face::Area | Face::Window(_) | Face::Sample(_) | Face::Icon(_) => return None,
         Face::Block { radius, colour } => Look::Block { radius: radius * scale, colour: *colour },
         Face::Drop { radius, colour } => Look::Drop { radius: radius * scale, colour: *colour },
         Face::Cover { key, radius } => Look::Cover { key: *key, radius: radius * scale },
@@ -1615,6 +1643,31 @@ pub mod tests {
         assert_eq!((content.config.frames["vẽ.exe"], content.config.frames["zalo.exe"]), (true, false));
         content.open_settings();
         assert_eq!(content.hear_panel(PanelNews::Away).is_some(), content.panels.bubble.is_open());
+    }
+
+    #[test]
+    fn hidden_folders_are_listed_and_taken_away_in_the_settings() {
+        let (mut content, _) = content();
+        for folder in [r"D:\Phim\Riêng", r"E:\", r"C:\Riêng", r"C:\a\Ảnh"] {
+            assert!(content.config.hidden.add(folder));
+        }
+        content.open_settings();
+        content.go_to(Tab::System, 0);
+        let all = says(&content.settings_page(&mut wide));
+        assert!(all.iter().any(|said| said == "Đang ẩn 4 folder"), "{all:?}");
+        assert!(!all.iter().any(|said| said.contains("Riêng") || said.contains("Ảnh")), "nobody asked: {all:?}");
+        let page = content.settings_page(&mut wide);
+        let part = page.parts.into_iter().find(|part| part.id == id(("button", "Đang ẩn 4 folder"))).unwrap();
+        part.click.unwrap()(&mut content);
+        let all = says(&content.settings_page(&mut wide));
+        for word in ["Thêm folder không cho tìm thấy", "Riêng (Phim)", "Riêng (C:)", "E:", "Ảnh"] {
+            assert!(all.iter().any(|said| said == word), "{word}: {all:?}");
+        }
+        assert!(!all.iter().any(|said| said.contains('\\')), "no path is on the screen: {all:?}");
+        let page = content.settings_page(&mut wide);
+        let part = page.parts.into_iter().find(|part| part.id == id(("folder out", r"D:\Phim\Riêng"))).unwrap();
+        assert!(part.click.unwrap()(&mut content) == Then::Stay && content.wants.save);
+        assert_eq!(content.config.hidden.list(), ["E:", r"C:\Riêng", r"C:\a\Ảnh"]);
     }
 
     #[test]

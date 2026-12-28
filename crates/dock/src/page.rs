@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use dock_core::{WindowId, apps::AppKey, row::ItemKey, signs::Sign, zones::Block};
+use dock_core::{WindowId, apps::AppKey, row::ItemKey, scenery::Show, signs::Sign, zones::Block};
 use dock_render::{Align, SpriteKey, TextBlock, TextLine};
 
 use crate::content::Content;
@@ -69,6 +69,8 @@ pub enum Face {
     },
     /// The live picture of a window.
     Window(WindowId),
+    /// A small screen that plays a way of Alt+Tab or Win+Tab.
+    Sample(Show),
     /// A picture with round corners.
     Cover {
         key: SpriteKey,
@@ -191,6 +193,8 @@ pub struct Page {
     pub parts: Vec<Part>,
     /// The parts of the page that scroll, each on its own.
     pub views: [Option<View>; 2],
+    /// Whether it is the bar itself that grows, and holds the page above what stands on it.
+    pub grows: bool,
     /// What is chosen from the start.
     pub first: Option<PartId>,
     /// Names the page. The next one of this name is the same one with something added or

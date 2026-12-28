@@ -12,6 +12,7 @@ use std::{
 use dock_core::{
     file::replace,
     find::{plain, rank},
+    hidden::Hidden,
 };
 use windows::{
     Win32::{
@@ -195,9 +196,9 @@ fn with_folder_sizes(ini: &str) -> Option<String> {
     ini.contains(&line(0)).then(|| ini.replacen(&line(0), &line(1), 1))
 }
 
-/// The best `most` files for what was typed, all of them below `folder` if there is one.
-/// `None` if Everything does not answer.
-pub fn find(text: &str, folder: Option<&str>, most: usize) -> Option<Vec<Hit>> {
+/// The best `most` files for what was typed, all of them below `folder` if there is one, and none
+/// that is `hidden`. `None` if Everything does not answer.
+pub fn find(text: &str, folder: Option<&str>, hidden: &Hidden, most: usize) -> Option<Vec<Hit>> {
     if !is_ready() {
         return None;
     }
@@ -205,15 +206,22 @@ pub fn find(text: &str, folder: Option<&str>, most: usize) -> Option<Vec<Hit>> {
     // A mark that is not closed would take the rest along.
     let close = if text.matches('"').count() % 2 == 1 { "\"" } else { "" };
     let text = format!("{}{close}", text.trim());
+    // It says nothing about the hidden folders themselves, only about what is in them.
+    let ask = |what: &str| {
+        let mut hits = window.ask(what)?;
+        hits.retain(|hit| !hidden.hides(&hit.path.to_string_lossy()));
+        Some(hits)
+    };
     let below = folder.map_or(String::new(), |folder| format!(r#"path:"{}\" "#, folder.trim_end_matches('\\')));
-    let mut hits = best(&text, window.ask(&format!("{below}<{text}>{CROWD}"))?, most);
+    let below = below + &hidden.as_query();
+    let mut hits = best(&text, ask(&format!("{below}<{text}>{CROWD}"))?, most);
     if hits.len() < most {
-        let more = best(&text, window.ask(&format!("{below}<{text}>"))?, most);
+        let more = best(&text, ask(&format!("{below}<{text}>"))?, most);
         hits.extend(more.into_iter().filter(|hit| !hits.contains(hit)).collect::<Vec<_>>());
         hits.truncate(most);
     }
     // Among many it may be too old to be looked at.
-    let named = named(&text).and_then(|named| window.ask(&format!("{below}{named}"))).unwrap_or_default();
+    let named = named(&text).and_then(|named| ask(&format!("{below}{named}"))).unwrap_or_default();
     Some(lead(named, hits, most))
 }
 
@@ -425,10 +433,10 @@ mod tests {
         let began = std::time::Instant::now();
         for text in ["a", "b", "win", "báo cáo"] {
             let began = std::time::Instant::now();
-            find(text, None, 12).unwrap();
+            find(text, None, &Hidden::default(), 12).unwrap();
             println!("{:?}", began.elapsed());
         }
-        let hits = find("notepad.exe", None, 12).expect("it does not run");
+        let hits = find("notepad.exe", None, &Hidden::default(), 12).expect("it does not run");
         println!(
             "{} hits in {:?}, {} with a size",
             hits.len(),
@@ -439,9 +447,15 @@ mod tests {
         // Hundreds of newer files have that in their names.
         let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
         assert!(
-            find("system32", None, 12).unwrap()[..NAMED]
+            find("system32", None, &Hidden::default(), 12).unwrap()[..NAMED]
                 .iter()
                 .any(|hit| hit.path.as_os_str().eq_ignore_ascii_case(&system))
         );
+        // As many are found elsewhere, and none in a folder that is hidden.
+        let hidden = Hidden::read(vec![env::var("SystemRoot").unwrap().to_uppercase()]);
+        let hits = find("system32", None, &hidden, 12).unwrap();
+        println!("{} without that folder", hits.len());
+        assert!(!hits.iter().any(|hit| hidden.hides(&hit.path.to_string_lossy())));
+        assert!(!find("notepad.exe", None, &hidden, 12).unwrap().iter().any(|hit| hit.path.starts_with(&system)));
     }
 }
