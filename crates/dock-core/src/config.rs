@@ -90,6 +90,9 @@ choices! {
     }
 }
 
+/// In the file once the ways of Alt+Tab and Win+Tab in it are those of the user.
+const NEW_WAYS: &str = "new_ways";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// `None` until the pins of the Windows taskbar were taken over.
@@ -129,14 +132,14 @@ impl Config {
     pub fn read(text: &str) -> (Self, bool) {
         let from = Reader::default();
         let all = from.all(text);
-        let config = Self {
+        let mut config = Self {
             pins: from.list(&all, "pins", read_pin),
             hover: from.get(&all, "hover", Hover::read).unwrap_or_default(),
             maximized: from.get(&all, "maximized", Maximized::read).unwrap_or_default(),
             minimised: from.get(&all, "minimised", Style::read).unwrap_or_default(),
             win_key: from.get(&all, "win_key", WinKeyFor::read).unwrap_or_default(),
-            alt_tab: from.get(&all, "alt_tab", AltTab::read).unwrap_or_default(),
-            win_tab: from.get(&all, "win_tab", WinTab::read).unwrap_or_default(),
+            alt_tab: from.get(&all, "alt_tab", AltTab::read).unwrap_or(AltTab::Waves),
+            win_tab: from.get(&all, "win_tab", WinTab::read).unwrap_or(WinTab::Desk),
             start: from.get(&all, "start", StartLayout::read),
             frames: read_frames(from.get(&all, "banner_apps", Value::as_object)),
             offers: from.get(&all, "offer_everything", Value::as_bool).unwrap_or(true),
@@ -149,6 +152,10 @@ impl Config {
             // The dock spoke only this one when there was no such key.
             speech: from.get(&all, "language", Speech::read).unwrap_or(Speech::Vietnamese),
         };
+        // The versions up to 1.0.2 wrote their usual ways down as if they had been chosen.
+        if !all.contains_key(NEW_WAYS) && (config.alt_tab, config.win_tab) == (AltTab::Tray, WinTab::Roots) {
+            (config.alt_tab, config.win_tab) = (AltTab::Waves, WinTab::Desk);
+        }
         (config, from.broken.get())
     }
 
@@ -166,6 +173,7 @@ impl Config {
         put("win_key", Some(self.win_key.key().into()));
         put("alt_tab", Some(self.alt_tab.key().into()));
         put("win_tab", Some(self.win_tab.key().into()));
+        put(NEW_WAYS, Some(true.into()));
         put("language", Some(self.speech.key().into()));
         put("start", self.start.as_ref().map(StartLayout::write));
         let frames = (self.frames != read_frames(None)).then(|| json!(self.frames));
@@ -178,10 +186,9 @@ impl Config {
         format!("{:#}\n", Value::Object(all))
     }
 
-    /// How everything is at first for those who read this language. Whoever has a file already
-    /// keeps what they had, also where the file does not say it.
+    /// How everything is at first for those who read this language.
     pub fn fresh(speech: Speech) -> Self {
-        let mut config = Self { speech, alt_tab: AltTab::Waves, win_tab: WinTab::Desk, ..Self::default() };
+        let mut config = Self { speech, ..Self::default() };
         if speech == Speech::English {
             config.widgets.flip(Detail::Lunar);
         }
@@ -336,8 +343,7 @@ mod tests {
         let all = read();
         assert_eq!((&all["hover"], &all["options"]["speed"]), (&json!("lift"), &json!(1.25)));
         assert_eq!((&all["options"]["switch"], &all["options"]["later"]), (&json!(1.0), &json!(1)));
-        // Not the ways that only who is new begins with.
-        assert_eq!((&all["alt_tab"], &all["win_tab"]), (&json!("tray"), &json!("roots")));
+        assert_eq!((&all["alt_tab"], &all["win_tab"]), (&json!("waves"), &json!("desk")));
         assert!(!Config::complete(&file).unwrap(), "once is enough");
         // What cannot be read is not written over.
         for bad in ["{ oops", r#"{"hover":7}"#] {
@@ -349,9 +355,20 @@ mod tests {
     }
 
     #[test]
-    fn who_is_new_begins_with_the_waves_and_the_desk() {
-        let new = Config::fresh(Speech::default());
-        assert_eq!((new.alt_tab, new.win_tab), (AltTab::Waves, WinTab::Desk));
+    fn everybody_has_the_waves_and_the_desk_until_they_choose() {
+        let ways = |config: Config| (config.alt_tab.key(), config.win_tab.key());
+        let read = |text: &str| ways(Config::read(text).0);
+        assert_eq!(ways(Config::fresh(Speech::default())), ("waves", "desk"));
+        assert_eq!(read(r#"{"hover":"lift"}"#), ("waves", "desk"));
+        // As the versions before wrote it, whether it was chosen or not.
+        assert_eq!(read(r#"{"alt_tab":"tray","win_tab":"roots"}"#), ("waves", "desk"));
+        // Whoever chose one of the two keeps both.
+        assert_eq!(read(r#"{"alt_tab":"fan","win_tab":"roots"}"#), ("fan", "roots"));
+        assert_eq!(read(r#"{"alt_tab":"windows","win_tab":"windows"}"#), ("windows", "windows"));
+        // Once the user goes back to the old ways, they stay.
+        let mut config = Config::read(r#"{"alt_tab":"tray","win_tab":"roots"}"#).0;
+        (config.alt_tab, config.win_tab) = (AltTab::Tray, WinTab::Roots);
+        assert_eq!(read(&config.write("{}")), ("tray", "roots"));
     }
 
     #[test]
