@@ -45,6 +45,8 @@ pub struct Network {
     pub on: bool,
     /// What Windows calls it that was joined before.
     pub known: Option<String>,
+    /// Whether Windows joins it by itself. Only certain of the one that is joined.
+    pub auto: bool,
 }
 
 impl Network {
@@ -64,6 +66,7 @@ pub fn sorted(all: Vec<Network>) -> Vec<Network> {
             Some(known) => {
                 (known.bars, known.on) = (known.bars.max(one.bars), known.on || one.on);
                 known.known = known.known.take().or(one.known);
+                known.auto &= one.auto;
             }
             None => list.push(one),
         }
@@ -116,14 +119,34 @@ pub fn profile(network: &Network, password: &str) -> Option<String> {
             )
         })?
     };
+    let mode = if network.auto { "auto" } else { "manual" };
     let (name, id) = (escaped(&network.name), network.id.iter().map(|b| format!("{b:02X}")).collect::<String>());
     Some(format!(
         "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\
          <name>{name}</name><SSIDConfig><SSID><hex>{id}</hex><name>{name}</name></SSID></SSIDConfig>\
-         <connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption>\
+         <connectionType>ESS</connectionType><connectionMode>{mode}</connectionMode><MSM><security><authEncryption>\
          <authentication>{auth}</authentication><encryption>{cipher}</encryption><useOneX>false</useOneX>\
          </authEncryption>{key}</security></MSM></WLANProfile>"
     ))
+}
+
+/// Whether Windows joins the network of this profile by itself, as it does unless told otherwise.
+pub fn is_auto(profile: &str) -> bool {
+    !profile.contains("<connectionMode>manual</connectionMode>")
+}
+
+/// The same profile with only that changed. `None` if it is none.
+pub fn with_auto(profile: &str, auto: bool) -> Option<String> {
+    const END: &str = "</connectionType>";
+    let mode = format!("<connectionMode>{}</connectionMode>", if auto { "auto" } else { "manual" });
+    let (from, to) = match (profile.find("<connectionMode>"), profile.find("</connectionMode>")) {
+        (Some(from), Some(to)) if from < to => (from, to + "</connectionMode>".len()),
+        // It may be left out.
+        _ => profile.find(END).map(|at| (at + END.len(), at + END.len()))?,
+    };
+    let new = format!("{}{mode}{}", &profile[..from], &profile[to..]);
+    // Only one that is joined by itself can be left by itself for a better one.
+    Some(if auto { new } else { new.replace("<autoSwitch>true<", "<autoSwitch>false<") })
 }
 
 #[cfg(test)]
@@ -132,7 +155,7 @@ mod tests {
 
     fn network(name: &str, bars: u8, on: bool, known: bool) -> Network {
         let known = known.then(|| name.to_string());
-        Network { name: name.into(), id: name.into(), bars, lock: Lock::Wpa2, cipher: 4, on, known }
+        Network { name: name.into(), id: name.into(), bars, lock: Lock::Wpa2, cipher: 4, on, known, auto: true }
     }
 
     #[test]
@@ -164,8 +187,22 @@ mod tests {
         assert!(told.contains("<name>A&amp;B&lt;&quot;&apos;&gt;</name>") && told.contains("<hex>41FF</hex>"));
         assert!(told.contains("<keyMaterial>p&lt;&amp;&gt;&quot;&apos;12</keyMaterial>") && told.contains("WPA2PSK"));
         assert_eq!(profile(&odd, "short"), None);
+        assert!(is_auto(&told) && !is_auto(&profile(&Network { auto: false, ..odd.clone() }, "12345678").unwrap()));
         let open = Network { lock: Lock::of(1), ..odd.clone() };
         assert!(profile(&open, "").is_some_and(|told| !told.contains("sharedKey") && told.contains(">none<")));
         assert_eq!(profile(&Network { lock: Lock::of(6), ..odd }, "12345678"), None);
+    }
+
+    #[test]
+    fn only_whether_it_is_joined_by_itself_changes_in_a_profile() {
+        let of = |mode: &str| format!("<a><connectionType>ESS</connectionType>{mode}<MSM>key</MSM></a>");
+        let (auto, manual) =
+            (of("<connectionMode>auto</connectionMode>"), of("<connectionMode>manual</connectionMode>"));
+        assert_eq!((with_auto(&auto, false), with_auto(&manual, true)), (Some(manual.clone()), Some(auto.clone())));
+        assert_eq!(with_auto(&of(""), false), Some(manual.clone()));
+        assert!(is_auto(&auto) && is_auto(&of("")) && !is_auto(&manual));
+        let switches = of("<connectionMode>auto</connectionMode><autoSwitch>true</autoSwitch>");
+        assert!(with_auto(&switches, false).unwrap().contains("manual</connectionMode><autoSwitch>false<"));
+        assert_eq!(with_auto("nothing", true), None);
     }
 }

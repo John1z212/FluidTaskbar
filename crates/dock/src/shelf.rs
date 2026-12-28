@@ -97,6 +97,8 @@ pub struct Shelf {
     /// that is being connected or let go.
     pub room: Room,
     pub picked: Option<Vec<u8>>,
+    /// Whether Windows is to join by itself the network whose password is typed.
+    pub auto: bool,
     pub calls: Option<(u128, bool)>,
     /// The user says when the tokens of Claude for a week come back.
     pub sets_week: bool,
@@ -150,6 +152,7 @@ impl Shelf {
             finds: false,
             room: Room::All,
             picked: None,
+            auto: true,
             calls: None,
             sets_week: false,
             asked: false,

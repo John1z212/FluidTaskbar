@@ -2,6 +2,7 @@
 
 use dock_core::{
     options::{Slider, Toggle},
+    scenery::Dyes,
     spring::Spring,
     stain::{Stain, stain},
 };
@@ -72,6 +73,12 @@ impl Content {
             Some(cover) => stain(cover.dye, if own > 0.0 { own } else { COVERED }),
             None => stain(options.skin.tint.dye(), own),
         }
+    }
+
+    /// What colours the things around the cards of Alt+Tab and Win+Tab. Clear glass has a colour, too.
+    pub fn dyes(&self) -> Dyes {
+        let [r, g, b, _] = self.stain();
+        Dyes { glass: [r, g, b], accent: self.config.options.skin.accent.mixed() }
     }
 }
 

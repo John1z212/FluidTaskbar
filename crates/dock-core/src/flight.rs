@@ -63,7 +63,12 @@ impl Flight {
 
     /// Moves on by `dt` seconds.
     pub fn step(&mut self, dt: f32) {
-        self.way.step(dt);
+        self.step_fast(dt, 1.0);
+    }
+
+    /// The same, `fast` times as fast.
+    pub fn step_fast(&mut self, dt: f32, fast: f32) {
+        self.way.step_fast(dt, fast);
         self.way.x = self.way.x.clamp(0.0, FULL);
         if self.is_over() {
             self.way.snap(self.way.target);

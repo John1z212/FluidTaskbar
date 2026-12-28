@@ -97,7 +97,7 @@ Put them on the dock, keep them in the drawer, or switch them off.
 | Icons and text | Icon size and spacing, any font of the computer, marks of open apps, names, badges, previews |
 | Widgets | Each of the 39 on the dock, in the drawer, or off; drag to sort them into left, middle and right |
 | Motion | Four hover effects, four minimize effects, speed, bounce, less motion |
-| Alt+Tab, Win+Tab | One of 14 styles for the first and of 13 for the second, or those of Windows |
+| Alt+Tab, Win+Tab | One of 14 styles for the first and of 13 for the second, or those of Windows; how fast they move |
 | System | Start with Windows, language (English or Vietnamese), what the Windows key opens, search with Everything, folders that must not be found |
 
 </details>

@@ -267,7 +267,13 @@ struct Host {
 impl Host {
     fn new(hwnd: HWND, args: Args, watch: WindowWatch) -> std::result::Result<Self, Error> {
         fetch_spare();
-        let mut config = Config::load(&data_dir()?.join("config.json"));
+        let file = data_dir()?.join("config.json");
+        match Config::complete(&file) {
+            Ok(true) => log!("dock: the settings have what is new in this version"),
+            Ok(false) => {}
+            Err(e) => log!("dock: the settings stay as the last version wrote them: {e}"),
+        }
+        let mut config = Config::load(&file);
         speak(config.speech);
         config.hover = args.hover.unwrap_or(config.hover);
         if args == Args::default() {
@@ -776,6 +782,7 @@ impl Host {
             room: Rect { b: at.t, ..monitor },
             scale,
             show: tray.show,
+            dyes: self.content.dyes(),
             desktop: wallpaper(),
             order: &from_the_top(&self.content.windows()),
             roots: tray.switch.windows()[tray.sheet().shown].iter().map(root).collect(),
@@ -1176,7 +1183,8 @@ impl Host {
             self.stage.stop();
         }
         self.fly(frame);
-        let speed = self.content.config.options[Slider::Speed];
+        let options = &self.content.config.options;
+        let speed = (options[Slider::Speed], options[Slider::Switch]);
         if let (Some(tray), Some(deck)) = (&self.content.panels.tray, self.stage.deck()) {
             let shown = tray.sheet().shown;
             deck.follow(&tray.switch.windows()[shown.clone()], tray.switch.at() - shown.start);
@@ -1293,6 +1301,8 @@ impl Host {
             tick: self.beat.last(),
             beat: self.beat.period(),
             speed: config.options[Slider::Speed],
+            // One that comes out of its card belongs to the switching.
+            fast: if self.tile.is_some() { config.options[Slider::Switch] } else { 1.0 },
         };
         let still = self.peek || self.locked || self.screen_off || content.scene.calm;
         // Nothing flies while an app fills the screen.

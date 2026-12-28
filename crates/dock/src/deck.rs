@@ -13,7 +13,7 @@ use dock_core::{
     cards::{Head, LANDS, OPENS, PICKS, Pose, Round, SPREADS, TURNS, card, clear, head_of, soft, unit, way},
     config::{AltTab, WinTab},
     geometry::Rect,
-    scenery::{Corner, Look, Painter, Show, rounds},
+    scenery::{Corner, Dyes, Look, Painter, Show, rounds},
     spring::Spring,
     switch::Way,
     views::{Own, View, beside},
@@ -142,6 +142,7 @@ pub struct Deck {
     /// Where the cards are laid out.
     room: Rect,
     show: Show,
+    dyes: Dyes,
     scale: f32,
     cards: Vec<Held>,
     /// Those of the page before, on their way out to the other side than `side`.
@@ -200,6 +201,7 @@ pub struct Table<'a> {
     pub room: Rect,
     pub scale: f32,
     pub show: Show,
+    pub dyes: Dyes,
     /// The window with the desktop on it.
     pub desktop: Option<WindowId>,
     /// The windows of the screen, the one on top first.
@@ -219,7 +221,7 @@ impl Deck {
         side: f32,
         old: Option<Self>,
     ) -> Result<Self> {
-        let Table { place, room, show, scale, .. } = table;
+        let Table { place, room, show, dyes, scale, .. } = table;
         let names = table.names.map(Rc::new);
         let fits = |deck: &Self| deck.place == place;
         let bare = old.as_ref().map(Self::backdrop);
@@ -295,6 +297,7 @@ impl Deck {
             place,
             room,
             show,
+            dyes,
             scale,
             cards,
             gone: known,
@@ -672,8 +675,9 @@ impl Deck {
         pose
     }
 
-    /// Moves everything on and draws it. `None` once it is over.
-    pub fn step(&mut self, now: Instant, beat: Duration, speed: f32, calm: bool) -> Option<Frame> {
+    /// Moves everything on and draws it. `None` once it is over. `speed`: 1 is usual, and the cards
+    /// are `fast` times as fast as that.
+    pub fn step(&mut self, now: Instant, beat: Duration, (speed, fast): (f32, f32), calm: bool) -> Option<Frame> {
         let fresh = self.take_pictures() || !self.drawn;
         self.read();
         let nothing = Some(Frame { interval: None, drawn: Drawn { gpu_ms: None, shown: None } });
@@ -697,20 +701,20 @@ impl Deck {
         }
         let interval = self.last.replace(now).map(|last| now - last);
         let dt = interval.unwrap_or(beat).as_secs_f32() * speed;
-        self.live(dt, calm);
+        self.live(dt, fast, calm);
         for spring in [&mut self.open, &mut self.rise, &mut self.turn] {
             if calm {
                 spring.snap(spring.target);
             } else {
-                spring.step(dt);
+                spring.step_fast(dt, fast);
             }
         }
         for card in &mut self.cards {
-            card.slip.step(dt);
+            card.slip.step_fast(dt, fast);
             if card.picture.is_some() || late || !self.busy && matches!(self.show, Show::All(_)) {
                 // Lying where their windows are, all at once, they need not fade in.
                 let first = !self.drawn && !self.again && matches!(self.show, Show::All(_));
-                card.there = if calm || first { 1.0 } else { (card.there + dt / COMES).min(1.0) };
+                card.there = if calm || first { 1.0 } else { (card.there + dt * fast / COMES).min(1.0) };
             }
         }
         // Where all fade away, nobody sees the very last of it.
@@ -793,7 +797,7 @@ impl Deck {
     }
 
     /// Moves on what moves by itself, and what follows the pointer and the chosen one.
-    fn live(&mut self, dt: f32, calm: bool) {
+    fn live(&mut self, dt: f32, fast: f32, calm: bool) {
         let asleep = calm || self.touched.elapsed() > RESTS;
         let to = if asleep { 0.0 } else { 1.0 };
         let step = dt / FALLS_ASLEEP;
@@ -831,14 +835,14 @@ impl Deck {
             if calm {
                 spring.snap(spring.target);
             } else {
-                spring.step(dt);
+                spring.step_fast(dt, fast);
             }
         }
     }
 
     /// What there is around the cards: below them, and above.
     fn scenery(&self, there: f32) -> (Vec<Corner>, Vec<Corner>) {
-        let painter = || Painter::new(self.room, self.place, there);
+        let painter = || Painter::new(self.room, self.place, there).dyed(self.dyes);
         let (mut below, mut above) = (painter(), painter());
         if there > 0.0 {
             match self.show {
@@ -849,6 +853,8 @@ impl Deck {
                 }
             }
             if let Some((at, tall)) = self.cross_at() {
+                // Red is red on any dock.
+                above.dyes = None;
                 above.cross(
                     at,
                     CROSS * tall / unit(self.room),

@@ -721,9 +721,12 @@ impl Content {
         let (bubble, scale) = (&self.panels.bubble, self.scale);
         let place = |[l, t, r, b]: [f32; 4]| [l + middle, t + top, r + middle, b + top];
         // On the tray it is a drop of glass, see `Bar::draw`.
-        if let Some((rect, clip, alpha)) = bubble.highlight().filter(|_| bubble.grown().is_none()) {
+        let mut highlight = bubble.highlight().filter(|_| bubble.grown().is_none()).map(|(rect, clip, alpha)| {
             let look = Look::Block { radius: bubble.roundness() * scale, colour: HIGHLIGHT };
-            quads.push(Quad { rect: place(rect), clip: Some(place(clip)), alpha, look });
+            Quad { rect: place(rect), clip: Some(place(clip)), alpha, look }
+        });
+        if bubble.lid().is_none() {
+            quads.extend(highlight.take());
         }
         for shown in bubble.parts() {
             let (look, rect) = match &shown.part.face {
@@ -737,8 +740,9 @@ impl Content {
                 },
             };
             quads.push(Quad { rect: place(rect), clip: Some(place(shown.clip)), alpha: shown.alpha, look });
-        }
-        for shown in bubble.parts() {
+            if bubble.lid() == Some(shown.part.id) {
+                quads.extend(highlight.take());
+            }
             let ([l, _, r, _], [_, t, right, _]) = (shown.rect, place(shown.rect));
             // Not on the small ones inside a group.
             if let Face::Icon(app) = &shown.part.face
@@ -894,6 +898,7 @@ pub mod tests {
             cipher: 4,
             on: false,
             known: known.then(|| name.into()),
+            auto: true,
         };
         content.open_widget(Widget::Quick);
         content.enter(Room::Wifi);
@@ -915,8 +920,12 @@ pub mod tests {
             page.parts.iter().any(|part| matches!(&part.face, Face::Text(text) if format!("{text:?}").contains(what)))
         };
         assert!(shows(&page, "•••••") && !shows(&page, "short"));
+        // Windows is to join it by itself, unless it is told not to.
+        assert!(content.shelf.auto && click(&mut content, id(("widget page", ("by itself", "row")))).is_some());
+        assert!(!content.shelf.auto && content.shelf.field.text() == "shorter than this");
         press(&mut content, VK_RETURN);
         assert_eq!(content.shelf.known.around.joining, Some("new".into()));
+        assert!(content.shelf.auto, "the next one is asked anew");
         assert!(content.field().is_none() && content.shelf.field.text().is_empty());
         // The keys lead back one step at a time.
         click(&mut content, row("new"));
@@ -1319,6 +1328,33 @@ pub mod tests {
         let down = acts.iter().find(|part| part.id == id(("power", '\u{E7E8}'))).unwrap();
         assert!(button.rect[1] - down.rect[3] < 20.0 && down.rect[0] < button.rect[0] && down.rect[2] > button.rect[0]);
         assert_eq!(open.first, Some(id(("power", '\u{E72E}'))));
+        // What is chosen lights up on the bed of the menu, not below it, and never on its way there.
+        content.panels.bubble.show(before, 0.0, 900.0, |_| None);
+        while content.panels.bubble.step(0.01) {}
+        content.panels.bubble.show(page(&content), 0.0, 900.0, |_| None);
+        loop {
+            let moves = content.panels.bubble.step(0.01);
+            let mut quads = Vec::new();
+            content.put_panels(&mut quads, 0.0, 0.0);
+            let at = |colour: &dyn Fn([f32; 4]) -> bool| {
+                quads.iter().rposition(|quad| matches!(quad.look, Look::Block { colour: c, .. } if colour(c)))
+            };
+            let (light, bed) = (at(&|c| c == HIGHLIGHT), at(&|c| c[3] == 1.0 && c[0] < 0.1));
+            assert!(light.is_none() || light > bed, "{light:?} {bed:?}");
+            // Nothing shows through the bed, and what is on it is never seen beside it.
+            let bed_now = &quads[bed.unwrap()];
+            assert_eq!(bed_now.alpha, 1.0);
+            let clips = quads[bed.unwrap() + 2..].iter().filter_map(|quad| quad.clip);
+            let ([l, t, r, b], near) = (bed_now.rect, 0.01);
+            assert!(clips.clone().count() > 0 || moves);
+            assert!({ clips }.all(|c| c[0] >= l - near && c[1] >= t - near && c[2] <= r + near && c[3] <= b + near));
+            let lock = acts.iter().find(|part| Some(part.id) == open.first).unwrap().rect;
+            assert!(light.is_none_or(|at| (quads[at].rect[3] - quads[at].rect[1] - (lock[3] - lock[1])).abs() < 0.1));
+            if !moves {
+                assert!(light.is_some() && bed.is_some());
+                break;
+            }
+        }
         // A click beside it, the key and typing close it, and Start stays.
         let beside = acts.iter().find(|part| part.quiet).unwrap().click.clone().unwrap();
         assert!(beside(&mut content) == Then::Stay && content.start.over == Over::Nothing);

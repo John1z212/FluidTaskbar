@@ -730,8 +730,9 @@ impl Stage {
         }
     }
 
-    /// Moves everything on. `beat`: from one frame to the next. `speed`: 1 is usual.
-    pub fn step(&mut self, now: Instant, beat: Duration, speed: f32, calm: bool) -> Option<Frame> {
+    /// Moves everything on. `beat`: from one frame to the next. `speed`: 1 is usual, and
+    /// switching is `fast` times as fast as that.
+    pub fn step(&mut self, now: Instant, beat: Duration, (speed, fast): (f32, f32), calm: bool) -> Option<Frame> {
         if !self.any() {
             self.last = None;
             return None;
@@ -744,7 +745,7 @@ impl Stage {
                 dark.snap(dark.target);
             } else {
                 let mut long = Spring { x: dark.x * 100.0, v: dark.v * 100.0, target: dark.target * 100.0, ..*dark };
-                long.step(dt);
+                long.step_fast(dt, fast);
                 (dark.x, dark.v) = (long.x / 100.0, long.v / 100.0);
             }
             if dark.x != was {
@@ -758,7 +759,7 @@ impl Stage {
         let mut at = 0;
         while let Some(leap) = self.leaps.get_mut(at) {
             // All four, whatever the first one says.
-            let flies = leap.place.iter_mut().fold(false, |flies, edge| edge.step(dt) | flies);
+            let flies = leap.place.iter_mut().fold(false, |flies, edge| edge.step_fast(dt, fast) | flies);
             if flies && !calm {
                 leap.show();
                 at += 1;
@@ -774,7 +775,7 @@ impl Stage {
             }
         }
         let deck = self.deck.as_mut()?;
-        let drawn = deck.step(now, beat, speed, calm);
+        let drawn = deck.step(now, beat, (speed, fast), calm);
         if let Some((pane, _, seen)) = &mut self.backdrop {
             let there = deck.backdrop();
             if *seen != there {

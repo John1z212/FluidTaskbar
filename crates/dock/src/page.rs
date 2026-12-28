@@ -138,6 +138,8 @@ pub struct Part {
     pub swipe: Option<Does>,
     /// It takes clicks, and nothing shows that.
     pub quiet: bool,
+    /// Where it grows out of. It is there at once then, and does not fade in.
+    pub grows_from: Option<[f32; 4]>,
 }
 
 impl Part {
@@ -156,6 +158,7 @@ impl Part {
             slides: None,
             swipe: None,
             quiet: false,
+            grows_from: None,
         }
     }
 
@@ -200,6 +203,9 @@ pub struct Page {
     /// Names the page. The next one of this name is the same one with something added or
     /// taken away, and stays scrolled as it is.
     pub keeps: Option<PartId>,
+    /// The last part of the bed of a menu that lies over the page: what is chosen lights up above
+    /// it, and what comes after it is seen only as far as it has grown.
+    pub lid: Option<PartId>,
 }
 
 impl Page {

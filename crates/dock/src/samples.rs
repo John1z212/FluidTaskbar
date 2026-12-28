@@ -8,7 +8,7 @@ use dock_core::{
     cards::{Pose, unit},
     geometry::Rect,
     sample::{COUNT, STEPS, Sample, Scene, window},
-    scenery::{Look, Show, rounds},
+    scenery::{Dyes, Look, Show, rounds},
 };
 use dock_render::{Card, CardStage, FlightPicture, View};
 use dock_system::gpu::Device;
@@ -36,6 +36,7 @@ pub struct Samples {
     pictures: Vec<FlightPicture>,
     tiles: Vec<(Tile, Sample)>,
     there: f32,
+    dyes: Option<Dyes>,
     last: Option<Instant>,
     drawn: bool,
 }
@@ -48,7 +49,7 @@ impl Samples {
             FlightPicture::new(device, size, &bgra)
         });
         let (pictures, stage) = (pictures.collect::<Result<_>>()?, CardStage::new(device, hwnd, place)?);
-        Ok(Self { stage, pictures, tiles: Vec::new(), there: 0.0, last: None, drawn: false })
+        Ok(Self { stage, pictures, tiles: Vec::new(), there: 0.0, dyes: None, last: None, drawn: false })
     }
 
     /// Whether there is anything to draw although the page stands still.
@@ -63,13 +64,15 @@ impl Samples {
         tiles: &[Tile],
         chosen: [Show; 2],
         open: bool,
-        (beat, speed, calm): (Duration, f32, bool),
+        dyes: Dyes,
+        (beat, speed, fast, calm): (Duration, f32, f32, bool),
     ) -> Result<Option<f32>> {
         let now = Instant::now();
         let dt = self.last.replace(now).map_or(beat, |last| now - last).as_secs_f32();
         let was = self.there;
         self.there = if open { (self.there + dt / COMES).min(1.0) } else { (self.there - dt / GOES).max(0.0) };
-        let mut changed = self.there != was || !self.drawn || self.tiles.len() != tiles.len();
+        let recoloured = self.dyes.replace(dyes) != Some(dyes);
+        let mut changed = recoloured || self.there != was || !self.drawn || self.tiles.len() != tiles.len();
         let mut known = std::mem::take(&mut self.tiles);
         for tile in tiles {
             let was = known.iter().position(|(known, _)| known.show == tile.show).map(|at| known.swap_remove(at));
@@ -90,7 +93,7 @@ impl Samples {
                 _ => {}
             }
             changed |= sample.moves() || before != Some(*tile);
-            sample.step(dt.min(0.05) * speed);
+            sample.step(dt.min(0.05) * speed, fast);
             self.tiles.push((*tile, sample));
         }
         if !self.moves() {
@@ -106,7 +109,7 @@ impl Samples {
             .iter()
             .filter(|(tile, _)| tile.rect.intersects(tile.clip))
             .map(|(tile, sample)| {
-                let scene = sample.scene(tile.rect, tile.alpha * there);
+                let scene = sample.scene(tile.rect, tile.alpha * there, dyes);
                 let cards = scene.cards.iter().map(|(n, pose)| card(pictures, *tile, *n, *pose)).collect();
                 (*tile, scene, cards)
             })

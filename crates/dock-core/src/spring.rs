@@ -34,6 +34,12 @@ impl Spring {
         self.step_held(dt, 1.0)
     }
 
+    /// The same, `fast` times as fast. In several steps, or a long one would be cut short.
+    pub fn step_fast(&mut self, dt: f32, fast: f32) -> bool {
+        let steps = fast.ceil().max(1.0);
+        (0..steps as u32).fold(false, |_, _| self.step(dt * fast / steps))
+    }
+
     /// The same with its damping multiplied by `hold`: less lets it swing longer.
     pub fn step_held(&mut self, dt: f32, hold: f32) -> bool {
         let dt = dt.clamp(0.0, LONGEST);
@@ -105,6 +111,18 @@ mod tests {
             most
         };
         assert!(farthest(0.5) > farthest(1.0) + 5.0 && farthest(1.8) < 101.0);
+    }
+
+    #[test]
+    fn three_times_as_fast_it_is_there_in_a_third_of_the_time() {
+        // Also where one frame is long: at 60 Hz, with all of the dock at twice its speed.
+        let (mut usual, mut fast) = (Spring::new(0.0, 190.0, 22.0), Spring::new(0.0, 190.0, 22.0));
+        (usual.target, fast.target) = (100.0, 100.0);
+        for _ in 0..4 {
+            (0..3).for_each(|_| _ = usual.step(2.0 / 60.0));
+            fast.step_fast(2.0 / 60.0, 3.0);
+            assert!((usual.x - fast.x).abs() < 0.01, "{} {}", usual.x, fast.x);
+        }
     }
 
     #[test]

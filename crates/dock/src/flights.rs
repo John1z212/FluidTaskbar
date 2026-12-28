@@ -63,6 +63,8 @@ pub struct Ground<'a> {
     pub beat: Duration,
     /// How fast everything moves; 1 is usual.
     pub speed: f32,
+    /// How many times as fast as that they fly.
+    pub fast: f32,
 }
 
 /// Pictures of windows on their way from the threads that read them. Reading one takes long enough
@@ -274,7 +276,7 @@ impl Flights {
                 continue;
             }
             if flies {
-                flight.step(dt * ground.speed);
+                flight.step_fast(dt * ground.speed, ground.fast);
             }
             match seat.stage.show(painter, flight, picture, (ground.scale, alpha)) {
                 Ok(ms) => gpu_ms = ms.map(|ms| ms + gpu_ms.unwrap_or(0.0)).or(gpu_ms),

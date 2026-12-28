@@ -46,7 +46,7 @@ impl Content {
     /// This network shows what can be done with it.
     fn pick_network(&mut self, picked: Option<Vec<u8>>) {
         self.type_anew();
-        (self.shelf.field, self.shelf.picked) = (TextField::secret(), picked);
+        (self.shelf.field, self.shelf.picked, self.shelf.auto) = (TextField::secret(), picked, true);
     }
 
     fn click_network(&mut self, network: &Network) -> Then {
@@ -69,6 +69,7 @@ impl Content {
         if !can_be_password(&typed) {
             self.shelf.wrong = true;
         } else if let Some(network) = network {
+            let network = Network { auto: self.shelf.auto, ..network };
             self.pick_network(None);
             self.shelf.join(network, Some(typed));
         }
@@ -76,27 +77,50 @@ impl Content {
     }
 }
 
+/// How wide and how tall a switch is.
+const SWITCH: (f32, f32) = (38.0, 22.0);
+
 impl Sheet<'_> {
     /// The way back, a name, and a switch for all of it.
     fn head(&mut self, name: &'static str, on: Option<bool>, turns: fn(&mut Content, bool)) {
-        const SWITCH: (f32, f32) = (38.0, 22.0);
         let (t, b, middle) = (self.y - 4.0, self.y + 28.0, self.y + 12.0);
         let end = if on.is_some() { R - SWITCH.0 - 12.0 } else { R };
         self.put("back", [L - 8.0, t, end, b], Face::Area).does(|content| content.enter(Room::All));
         self.put("back sign", [L - 2.0, t, L + 14.0, b], symbol('\u{E76B}', 12.0, INK));
         self.left(("title", name), [L + 24.0, t, end, b], name, (15.0, 600, INK));
         if let Some(on) = on {
-            let (l, r) = (R - SWITCH.0, R);
-            let (bed, ink, x) = if on { (self.accent(1.0), DEEP, r - 11.0) } else { (GROOVE, INK, l + 11.0) };
-            let half = SWITCH.1 / 2.0;
-            self.put("switch", [l - 8.0, t, r + 8.0, b], Face::Area).does(move |content| {
+            self.put("switch", [R - SWITCH.0 - 8.0, t, R + 8.0, b], Face::Area).does(move |content| {
                 turns(content, !on);
                 Then::Stay
             });
-            self.put("switch bed", [l, middle - half, r, middle + half], block(half, bed));
-            self.put("switch knob", [x - 8.0, middle - 8.0, x + 8.0, middle + 8.0], block(8.0, ink));
+            self.switch("all", middle, on);
         }
         self.y = b + 8.0;
+    }
+
+    /// What a switch at the right edge looks like.
+    fn switch(&mut self, key: &str, middle: f32, on: bool) {
+        let (l, half) = (R - SWITCH.0, SWITCH.1 / 2.0);
+        let (bed, ink, x) = if on { (self.accent(1.0), DEEP, R - 11.0) } else { (GROOVE, INK, l + 11.0) };
+        self.put(("switch bed", key), [l, middle - half, R, middle + half], block(half, bed));
+        self.put(("switch knob", key), [x - 8.0, middle - 8.0, x + 8.0, middle + 8.0], block(8.0, ink));
+    }
+
+    /// Whether Windows joins the network above by itself.
+    fn by_itself(&mut self, on: bool, turns: fn(&mut Content, bool)) {
+        let (t, b) = (self.y, self.y + ROW);
+        self.area("by itself", ROW, move |content| {
+            turns(content, !on);
+            Then::Stay
+        });
+        self.left(
+            "by itself name",
+            [L, t, R - SWITCH.0 - 12.0, b],
+            say("Tự kết nối", "Connect automatically"),
+            (13.0, 400, INK),
+        );
+        self.switch("by itself", (t + b) / 2.0, on);
+        self.y = b + 6.0;
     }
 
     /// Half of the panel: a click on it switches, one on its end opens what there is to choose.
@@ -184,6 +208,9 @@ impl Sheet<'_> {
         }
         self.y += 2.0;
         if network.on {
+            if network.known.is_some() {
+                self.by_itself(network.auto, |content, on| content.shelf.set_auto(on));
+            }
             let forgets = (say("Quên mạng", "Forget"), true);
             self.tiles(&[(say("Ngắt", "Disconnect"), false), forgets], |content, forgets| {
                 content.shelf.leave_network(forgets);
@@ -192,6 +219,7 @@ impl Sheet<'_> {
             return;
         }
         self.password();
+        self.by_itself(shelf.auto, |content, on| content.shelf.auto = on);
         self.tiles(&[(say("Nối", "Join"), ())], |content, ()| _ = content.join_typed());
     }
 

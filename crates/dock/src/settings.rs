@@ -709,6 +709,8 @@ impl Sheet<'_, '_> {
     /// How Alt+Tab and Win+Tab show the windows, each way as a small screen that plays it.
     fn switching(&mut self) {
         let (now, all) = (self.content.config.alt_tab, self.content.config.win_tab);
+        self.slider(Slider::Switch);
+        self.y += REST;
         self.head(say("Alt+Tab", "Alt+Tab"));
         let set_turns = |way| set(move |config| config.alt_tab = way);
         self.samples(AltTab::ALL, now, AltTab::name, Show::Turns, set_turns);

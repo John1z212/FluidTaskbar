@@ -849,6 +849,14 @@ impl Shelf {
         }
     }
 
+    /// Whether Windows joins the network that is joined by itself from now on.
+    pub fn set_auto(&mut self, auto: bool) {
+        let known = self.known.around.list.iter().find(|one| one.on).and_then(|one| one.known.as_deref());
+        if let (Some(air), Some(known)) = (self.readers.air.get(), known) {
+            air.set_auto(known, auto);
+        }
+    }
+
     /// Connects a Bluetooth device, or lets it go.
     pub fn connect(&mut self, device: u128, on: bool) {
         self.calls = Some((device, on));

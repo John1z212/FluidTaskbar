@@ -147,6 +147,8 @@ choices! {
         Speed "speed" "Tốc độ" "Speed" [0.5, 2.0, 0.05, 1.0],
         /// How fast the panels open and change, besides that.
         Panels "panels" "Tốc độ mở bảng" "Panel speed" [0.5, 3.0, 0.05, 1.0],
+        /// How fast Alt+Tab and Win+Tab are, besides that.
+        Switch "switch" "Tốc độ chuyển" "Switching speed" [0.5, 3.0, 0.05, 1.0],
         Bounce "bounce" "Độ nảy" "Bounce" [0.0, 2.0, 0.05, 1.0],
     }
 }

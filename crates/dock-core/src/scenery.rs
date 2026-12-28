@@ -85,9 +85,40 @@ pub struct Corner {
     pub colour: Colour,
 }
 
+/// From here on a colour is a light or a line, and below it glass, water or a floor.
+const LIT: f32 = 0.97;
+/// A colour as strong as this is taken over whole, a paler one stays pale.
+const STRONG: f32 = 0.4;
+
+/// The colours of the dock, which everything around the cards takes on: wide things that of its
+/// glass, lights and lines that of what is chosen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dyes {
+    pub glass: [f32; 3],
+    pub accent: [f32; 3],
+}
+
+impl Dyes {
+    /// As light as it was, and what was white stays white.
+    fn dye(&self, colour: [f32; 3]) -> [f32; 3] {
+        let ends = |[r, g, b]: [f32; 3]| (r.min(g).min(b), r.max(g).max(b));
+        let (least, most) = ends(colour);
+        let to = if most < LIT { self.glass } else { self.accent };
+        let (low, high) = ends(to);
+        if most <= 0.0 {
+            return colour;
+        }
+        let wide = high - low;
+        let strong = (most - least) / most * (wide / high.max(1e-3) / STRONG).min(1.0);
+        to.map(|part| most * (1.0 - strong * (high - part) / wide.max(1e-3)))
+    }
+}
+
 /// Makes triangles.
 pub struct Painter {
     pub corners: Vec<Corner>,
+    /// Without them every colour is as it is given.
+    pub dyes: Option<Dyes>,
     middle: Point,
     unit: f32,
     /// How much of everything is there.
@@ -108,7 +139,11 @@ impl Painter {
         let middle = ((l + r) / 2.0, (t + b) / 2.0);
         let [l, t, r, b] = place.edges();
         let edges = [(l - middle.0) / unit, (t - middle.1) / unit, (r - middle.0) / unit, (b - middle.1) / unit];
-        Self { corners: Vec::new(), middle, unit, alpha: clear(alpha), edges }
+        Self { corners: Vec::new(), dyes: None, middle, unit, alpha: clear(alpha), edges }
+    }
+
+    pub fn dyed(self, dyes: Dyes) -> Self {
+        Self { dyes: Some(dyes), ..self }
     }
 
     /// Where a point of the screen is.
@@ -118,6 +153,7 @@ impl Painter {
 
     fn corner(&mut self, (x, y): Point, across: Point, fill: Fill, [r, g, b, a]: Colour) {
         let at = [self.middle.0 + x * self.unit, self.middle.1 + y * self.unit];
+        let [r, g, b] = self.dyes.map_or([r, g, b], |dyes| dyes.dye([r, g, b]));
         let colour = [r, g, b, a * self.alpha];
         self.corners.push(Corner { at, across: across.into(), fill: fill as u8 as f32, colour });
     }
@@ -571,6 +607,29 @@ mod tests {
                 is_sound(&format!("{style:?} above"), &above.corners);
             }
         }
+    }
+
+    #[test]
+    fn what_is_around_the_cards_takes_the_colours_of_the_dock() {
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|n| (a[n] - b[n]).abs() < 0.01);
+        let of = |colour: u32, dyes: Dyes| {
+            let [r, g, b, _] = rgb(colour, 1.0);
+            dyes.dye([r, g, b])
+        };
+        let (green, pink, grey) = ([0.0, 0.3, 0.1], [1.0, 0.4, 0.7], [0.3; 3]);
+        let dyes = Dyes { glass: green, accent: pink };
+        // A wave is glass, a lamp is a light, and each is as light as before.
+        let [r, g, b] = of(0x2A93A6, dyes);
+        assert!(r < b && b < g && (g - 166.0 / 255.0).abs() < 0.01, "{r} {g} {b}");
+        let [r, g, b] = of(0xFFA743, dyes);
+        assert!(g < b && b < r && r > 0.99, "{r} {g} {b}");
+        assert!(near(of(0xFFFFFF, dyes), [1.0; 3]) && near(of(0x000000, dyes), [0.0; 3]));
+        // A dock without a colour gives none.
+        assert!(near(of(0x5CC7D6, Dyes { glass: grey, accent: grey }), [214.0 / 255.0; 3]));
+        assert!(near(of(0x5CC7D6, Dyes { glass: [0.0; 3], accent: grey }), [214.0 / 255.0; 3]));
+        let mut to = Painter::new(ROOM, PLACE, 1.0).dyed(dyes);
+        to.disc((0.0, 0.0), (1.0, 1.0), rgb(0x2A93A6, 0.5));
+        assert!(to.corners.iter().all(|corner| corner.colour[1] > corner.colour[2] && corner.colour[3] == 0.5));
     }
 
     /// The triangles of a line lie on both sides of it, and it is as wide as it should be.

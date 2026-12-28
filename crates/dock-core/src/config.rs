@@ -178,9 +178,10 @@ impl Config {
         format!("{:#}\n", Value::Object(all))
     }
 
-    /// How everything is at first for those who read this language.
+    /// How everything is at first for those who read this language. Whoever has a file already
+    /// keeps what they had, also where the file does not say it.
     pub fn fresh(speech: Speech) -> Self {
-        let mut config = Self { speech, ..Self::default() };
+        let mut config = Self { speech, alt_tab: AltTab::Waves, win_tab: WinTab::Desk, ..Self::default() };
         if speech == Speech::English {
             config.widgets.flip(Detail::Lunar);
         }
@@ -193,6 +194,23 @@ impl Config {
             return Self::fresh(Speech::default());
         }
         file::load(file, Self::read)
+    }
+
+    /// Adds to the file of an older version what is new in this one, with its usual value. All
+    /// else stays as it is. One that is damaged is left alone until something is changed. Returns
+    /// whether anything was added.
+    pub fn complete(file: &Path) -> io::Result<bool> {
+        if !file.try_exists()? {
+            return Ok(false);
+        }
+        let before = file::read(file)?;
+        let (config, broken) = Self::read(&before);
+        let after = config.write(&before);
+        let all = |text: &str| serde_json::from_str::<Value>(text).ok();
+        if broken || all(&before) == all(&after) {
+            return Ok(false);
+        }
+        file::replace(file, &after).map(|()| true)
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
@@ -303,6 +321,37 @@ mod tests {
     fn a_missing_file_means_first_run() {
         assert_eq!(Config::load(std::path::Path::new("Z:\\no\\config.json")), Config::fresh(Speech::English));
         assert_eq!(Config::fresh(Speech::English).pins, None);
+    }
+
+    #[test]
+    fn a_file_of_an_older_version_gets_what_is_new_and_keeps_the_rest() {
+        let dir = folder("older");
+        let file = dir.join("config.json");
+        let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(!Config::complete(&file).unwrap() && !file.exists(), "who is new has none yet");
+        std::fs::write(&file, r#"{"hover":"lift","options":{"speed":1.25,"later":1},"pins":[]}"#).unwrap();
+        let old = Config::load(&file);
+        assert!(Config::complete(&file).unwrap());
+        assert_eq!(Config::load(&file), old);
+        let all = read();
+        assert_eq!((&all["hover"], &all["options"]["speed"]), (&json!("lift"), &json!(1.25)));
+        assert_eq!((&all["options"]["switch"], &all["options"]["later"]), (&json!(1.0), &json!(1)));
+        // Not the ways that only who is new begins with.
+        assert_eq!((&all["alt_tab"], &all["win_tab"]), (&json!("tray"), &json!("roots")));
+        assert!(!Config::complete(&file).unwrap(), "once is enough");
+        // What cannot be read is not written over.
+        for bad in ["{ oops", r#"{"hover":7}"#] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(!Config::complete(&file).unwrap());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn who_is_new_begins_with_the_waves_and_the_desk() {
+        let new = Config::fresh(Speech::default());
+        assert_eq!((new.alt_tab, new.win_tab), (AltTab::Waves, WinTab::Desk));
     }
 
     #[test]

@@ -3,13 +3,13 @@
 
 use std::{ffi::c_void, ptr::null_mut, time::Duration};
 
-use dock_core::wifi::{Lock, Network, profile, sorted};
+use dock_core::wifi::{Lock, Network, is_auto, profile, sorted, with_auto};
 use windows::{
     Win32::{
         Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, WIN32_ERROR},
         NetworkManagement::WiFi::*,
     },
-    core::{GUID, HSTRING, PCWSTR, Result},
+    core::{GUID, HSTRING, PCWSTR, PWSTR, Result},
 };
 
 use crate::{
@@ -111,6 +111,16 @@ impl Watch<Air> {
         });
     }
 
+    /// Whether Windows joins this one by itself from now on.
+    pub fn set_auto(&self, known: &str, auto: bool) {
+        let known = HSTRING::from(known);
+        self.tell(move |air| {
+            let set = air.set_auto(&known, auto);
+            let _ = set.inspect_err(|e| log!("wifi: whether a network is joined by itself could not be set: {e}"));
+            true
+        });
+    }
+
     /// Windows no longer joins it by itself, and asks for the password again.
     pub fn forget(&self, known: &str) {
         let known = HSTRING::from(known);
@@ -159,10 +169,40 @@ impl Air {
             let list = std::slice::from_raw_parts((&raw const (*all).Network).cast::<WLAN_AVAILABLE_NETWORK>(), count);
             // Two computers beside each other are no network one joins from here.
             let list = list.iter().filter(|one| one.dot11BssType == dot11_BSS_type_infrastructure);
-            let list = list.map(read).collect();
+            let mut list: Vec<Network> = list.map(read).collect();
             WlanFreeMemory(all.cast());
+            for one in list.iter_mut().filter(|one| one.on) {
+                let told = one.known.as_ref().and_then(|known| self.profile(&HSTRING::from(known)).ok());
+                one.auto = told.is_none_or(|(told, _)| is_auto(&told));
+            }
             Ok(list)
         }
+    }
+
+    /// What Windows knows of a network, and whether that is for all users. The key in it stays
+    /// encrypted.
+    fn profile(&self, known: &HSTRING) -> Result<(String, u32)> {
+        let (mut told, mut flags) = (PWSTR::null(), 0);
+        // SAFETY: Valid outputs; the text is read before it is freed.
+        unsafe {
+            check(WlanGetProfile(self.windows, &self.card, known, None, &mut told, Some(&mut flags), None))?;
+            let text = told.to_string();
+            WlanFreeMemory(told.0.cast());
+            Ok((text?, flags))
+        }
+    }
+
+    fn set_auto(&self, known: &HSTRING, auto: bool) -> Result<()> {
+        let (told, flags) = self.profile(known)?;
+        let new = with_auto(&told, auto)
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::ERROR_INVALID_DATA))?;
+        self.tell_profile(flags & OWN, &HSTRING::from(new))
+    }
+
+    fn tell_profile(&self, flags: u32, told: &HSTRING) -> Result<()> {
+        let mut why = 0;
+        // SAFETY: The text outlives the call; `why` is a valid output.
+        check(unsafe { WlanSetProfile(self.windows, &self.card, flags, told, PCWSTR::null(), true, None, &mut why) })
     }
 
     fn join(&mut self, network: &Network, password: Option<&str>) -> Result<()> {
@@ -173,14 +213,7 @@ impl Air {
                 let told = told
                     .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::ERROR_INVALID_PARAMETER))?;
                 let told = HSTRING::from(told);
-                let tell = |flags| {
-                    let mut why = 0;
-                    // SAFETY: The text outlives the call; `why` is a valid output.
-                    check(unsafe {
-                        WlanSetProfile(self.windows, &self.card, flags, &told, PCWSTR::null(), true, None, &mut why)
-                    })
-                };
-                tell(0).or_else(|_| tell(OWN))?;
+                self.tell_profile(0, &told).or_else(|_| self.tell_profile(OWN, &told))?;
                 let name = HSTRING::from(&network.name);
                 self.new = Some(name.clone());
                 name
@@ -243,6 +276,7 @@ fn read(one: &WLAN_AVAILABLE_NETWORK) -> Network {
         cipher: one.dot11DefaultCipherAlgorithm.0,
         on: one.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0,
         known: (one.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE != 0 && !known.is_empty()).then(|| known.into()),
+        auto: true,
     }
 }
 
@@ -293,6 +327,27 @@ mod tests {
         assert!(around.list.iter().all(|one| !one.id.is_empty() && (1..=4).contains(&one.bars)));
         assert_eq!((around.joining, around.failed), (None, None));
         air.look();
+    }
+
+    /// Tells Windows once more what it knows already: nothing changes, and nothing is cut off.
+    #[test]
+    #[ignore = "writes the profile of the network this computer is in, as it is"]
+    fn whether_it_is_joined_by_itself_can_be_set() {
+        let (tell, told) = channel();
+        let air = watch_air(move |around| tell.send(around).unwrap_or(()));
+        let around = told.recv_timeout(Duration::from_secs(5)).expect("Wi-Fi");
+        let on = around.list.into_iter().find(|one| one.on).expect("a network is joined");
+        let (done, ended) = channel();
+        air.tell(move |air| {
+            let known = HSTRING::from(on.known.as_deref().unwrap_or_default());
+            let before = air.profile(&known).map(|(told, _)| told);
+            let set = air.set_auto(&known, on.auto);
+            let same = air.profile(&known).ok().map(|(told, _)| is_auto(&told)) == Some(on.auto);
+            let still = air.list().is_ok_and(|list| list.iter().any(|one| one.on && one.id == on.id));
+            done.send((before.is_ok(), set.map_err(|e| e.code()), same, still)).unwrap_or(());
+            false
+        });
+        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok((true, Ok(()), true, true)));
     }
 
     /// As the dock does it once somebody clicks a known network. The computer is offline for a moment.

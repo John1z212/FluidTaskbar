@@ -5,7 +5,7 @@ use crate::{
     cards::{CARD, LANDS, OPENS, PICKS, Pose, Round, SPACE, SPREADS, Spot, TURNS, clear, mix, unit},
     config::{AltTab, WinTab},
     geometry::Rect,
-    scenery::{Corner, Painter, Show, rgb},
+    scenery::{Corner, Dyes, Painter, Show, rgb},
     spring::Spring,
     views::{Own, View, chance},
 };
@@ -142,8 +142,8 @@ impl Sample {
         self.moves
     }
 
-    /// Moves on by `dt` seconds.
-    pub fn step(&mut self, dt: f32) {
+    /// Moves on by `dt` seconds, the windows `fast` times as fast as that.
+    pub fn step(&mut self, dt: f32, fast: f32) {
         if !self.moves {
             return;
         }
@@ -164,7 +164,7 @@ impl Sample {
         self.look();
         let springs = [&mut self.open, &mut self.turn].into_iter().chain(&mut self.picks).chain(&mut self.eye);
         // All of them, whatever the first one says.
-        let moving = springs.fold(false, |any, spring| spring.step(dt) | any);
+        let moving = springs.fold(false, |any, spring| spring.step_fast(dt, fast) | any);
         self.moves = moving || self.left > 0 || self.awake > 0.0;
     }
 
@@ -220,7 +220,7 @@ impl Sample {
     }
 
     /// `alpha`: how much of everything is there.
-    pub fn scene(&self, tile: Rect, alpha: f32) -> Scene {
+    pub fn scene(&self, tile: Rect, alpha: f32, dyes: Dyes) -> Scene {
         let room = Self::room(tile);
         let (u, open) = (unit(room), self.open.x / ALL);
         let size = |n: usize| (WINDOWS[n].0.0 * u, WINDOWS[n].0.1 * u);
@@ -230,7 +230,7 @@ impl Sample {
             Spot { x, y, scale: 0.92, depth: -(n as f32), ..Spot::default() }.pose(size(n), room)
         };
         let there = clear(open * 1.3 - 0.3) * alpha;
-        let painter = || Painter::new(room, tile, there);
+        let painter = || Painter::new(room, tile, there).dyed(dyes);
         let (mut below, mut above) = (painter(), painter());
         let mut cards: Vec<(Option<usize>, Pose)> = match (self.show, self.is_row()) {
             (_, Some(y)) => {
@@ -300,6 +300,7 @@ fn icon(tile: Rect, n: usize) -> f32 {
 mod tests {
     use super::*;
 
+    const DYES: Dyes = Dyes { glass: [0.1, 0.4, 0.4], accent: [1.0, 0.5, 0.7] };
     const TILE: Rect = Rect { l: 100, t: 50, r: 368, b: 232 };
 
     fn every() -> impl Iterator<Item = Show> {
@@ -317,7 +318,7 @@ mod tests {
     #[test]
     fn each_way_shows_its_windows_on_the_small_screen() {
         for show in every() {
-            let scene = Sample::new(show).scene(TILE, 1.0);
+            let scene = Sample::new(show).scene(TILE, 1.0, DYES);
             is_sound(show, &scene);
             let on = |pose: &Pose| TILE.l as f32 <= pose.x && pose.x <= TILE.r as f32 && TILE.t as f32 <= pose.y;
             let seen = scene.cards.iter().filter(|(n, pose)| n.is_some() && pose.alpha > 0.5 && on(pose)).count();
@@ -333,18 +334,18 @@ mod tests {
             sample.play(STEPS);
             let mut seconds = 0.0;
             while sample.moves() {
-                sample.step(1.0 / 60.0);
-                is_sound(show, &sample.scene(TILE, 1.0));
+                sample.step(1.0 / 60.0, 1.0);
+                is_sound(show, &sample.scene(TILE, 1.0, DYES));
                 seconds += 1.0 / 60.0;
                 assert!(seconds < 20.0, "{show:?} never rests");
             }
             assert!(seconds > 5.0, "{show:?} {seconds}");
             // Whoever goes away does not wait for the end of it.
             sample.play(STEPS);
-            sample.step(0.02);
+            sample.step(0.02, 1.0);
             sample.rest();
             let rests = (0..180).any(|_| {
-                sample.step(1.0 / 60.0);
+                sample.step(1.0 / 60.0, 1.0);
                 !sample.moves()
             });
             assert!(rests, "{show:?}");

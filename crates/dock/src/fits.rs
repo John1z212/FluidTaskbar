@@ -98,6 +98,7 @@ fn fill(content: &mut Content) {
         cipher: 4,
         on,
         known: on.then(|| name.into()),
+        auto: true,
     };
     known.around.list = vec![network("A", true, Lock::Wpa2), network("B", false, Lock::Wpa3)];
     known.around.list.extend([network("C", false, Lock::None), network("D", false, Lock::Other)]);

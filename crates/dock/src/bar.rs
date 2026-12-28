@@ -830,9 +830,11 @@ impl Bar {
         let (still, was_on) = (content.scene.calm, content.panels.bubble.is_on());
         // All of them, whatever the first one says.
         let scene = content.scene.step(dt);
+        // The tray of the windows is the bar, grown. It keeps its pace on the way back.
+        let switch = if content.panels.bubble.grown().is_some() { content.config.options[Slider::Switch] } else { 1.0 };
         content.panels.bubble.stand_on(content.scene.widest());
         let moving = scene
-            | content.panels.step(dt, content.config.options[Slider::Panels], still)
+            | content.panels.step(dt, content.config.options[Slider::Panels] * switch, still)
             | content.badges.step(dt, still)
             | content.shelf.step(dt, still)
             | content.step_dye(dt, still)
@@ -904,8 +906,8 @@ impl Bar {
                 .ok();
         }
         let chosen = [Show::Turns(config.alt_tab), Show::All(config.win_tab)];
-        let pace = (beat, config.options[Slider::Speed], content.scene.calm);
-        let shown = self.samples.as_mut()?.show(&tiles, chosen, bubble.is_open(), pace);
+        let pace = (beat, config.options[Slider::Speed], config.options[Slider::Switch], content.scene.calm);
+        let shown = self.samples.as_mut()?.show(&tiles, chosen, bubble.is_open(), content.dyes(), pace);
         // If the graphics card is gone the glass finds out as well.
         shown.inspect_err(|e| log!("settings: it could not be played: {e}")).ok().flatten()
     }

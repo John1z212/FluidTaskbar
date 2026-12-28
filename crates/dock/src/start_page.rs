@@ -39,6 +39,8 @@ pub const TILE: (f32, f32) = ((R - L) / COLUMNS as f32, 98.0);
 /// An app's icon on its tile.
 pub const ICON: f32 = 40.0;
 const ROW: f32 = 42.0;
+/// The power button.
+const POWER: [f32; 4] = [R - 32.0, 469.0, R, 500.0];
 /// Where Everything is to be had.
 const PAGE: &str = "https://www.voidtools.com/downloads/";
 /// The widest text of the field, and of the title.
@@ -199,6 +201,7 @@ impl<'a> Sheet<'a> {
             let r = R - n as f32 * 36.0;
             let button = page.put(("foot", sign), [r - 32.0, t, r, b], Face::Area);
             if n == 0 {
+                debug_assert_eq!(button.rect, POWER);
                 button.does(|content| content.lay_over(Over::Powers))
             } else {
                 button.does(opens(what))
@@ -215,15 +218,18 @@ impl<'a> Sheet<'a> {
         &mut self.page
     }
 
-    /// The bed of something that lies over the page.
-    fn cover(&mut self, name: &str, [l, t, r, b]: [f32; 4]) {
+    /// The bed of something that lies over the page and grows out of `from`. It hides what is below
+    /// it from the start, which would show through a bed that fades in.
+    fn cover(&mut self, name: &str, [l, t, r, b]: [f32; 4], from: [f32; 4]) {
         // As dark as the glass is without light, in its colour.
         let [red, green, blue, a] = self.content.dye.now();
         let bed = |own: f32, dye: f32| own + (dye * 0.42 - own) * a;
         let bed = [bed(0.075, red), bed(0.095, green), bed(0.10, blue), 1.0];
         let page = self.beside();
-        page.put((name, "bed"), [l, t, r, b], block(15.0, bed));
-        page.put((name, "glass"), [l, t, r, b], Face::Drop { radius: 15.0, colour: [1.0, 1.0, 1.0, 0.02] });
+        page.put((name, "bed"), [l, t, r, b], block(15.0, bed)).grows_from = Some(from);
+        page.put((name, "glass"), [l, t, r, b], Face::Drop { radius: 15.0, colour: [1.0, 1.0, 1.0, 0.02] })
+            .grows_from = Some(from);
+        page.lid = Some(id((name, "glass")));
     }
 
     /// A button like a drop of glass in the accent that ends at `r`. Returns where it begins.
@@ -398,7 +404,7 @@ impl<'a> Sheet<'a> {
         let all: Vec<_> = all.into_iter().filter(|(.., can)| *can).collect();
         let (l, b) = (R - WIDE, 462.0);
         let t = b - 2.0 * AROUND - all.len() as f32 * TALL;
-        self.cover("powers", [l, t, R, b]);
+        self.cover("powers", [l, t, R, b], POWER);
         let page = &mut self.page;
         for (n, (name, sign, what, _)) in all.into_iter().enumerate() {
             let t = t + AROUND + n as f32 * TALL;

@@ -121,6 +121,8 @@ pub struct Bubble {
     cursor_alpha: Spring,
     /// Of the corners of the highlight.
     round: Spring,
+    /// See `Page::lid`. It stays while the bubble closes.
+    lid: Option<PartId>,
     chosen: Option<PartId>,
     pressed: Option<PartId>,
     held: Option<Held>,
@@ -170,6 +172,9 @@ fn both(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
 }
 
+/// Cuts nothing.
+const EVERYWHERE: [f32; 4] = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
+
 /// The four edges around a middle.
 fn around(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
     [x - w, y - h, x + w, y + h]
@@ -187,6 +192,7 @@ impl Default for Bubble {
             cursor: [spring(0.0, CURSOR); 4],
             cursor_alpha: spring(0.0, FADE),
             round: spring(CORNERS, CURSOR),
+            lid: None,
             chosen: None,
             pressed: None,
             held: None,
@@ -285,6 +291,10 @@ impl Bubble {
         self.take_over(take(&mut page.parts), (wide, tall), picture);
         self.send_off(keeps, sight, seen.filter(|_| keeps), page.views[0].is_some());
 
+        if std::mem::replace(&mut self.lid, page.lid) != page.lid {
+            // It must not be seen on its way from below the menu, or back.
+            self.cursor_alpha.snap(0.0);
+        }
         let first = page.first;
         // What was chosen since stays chosen.
         let moved = self.chosen != self.page.as_ref().and_then(|page| page.first);
@@ -337,8 +347,9 @@ impl Bubble {
         let (count, mut next, mut new) = (old.len(), 0, Vec::with_capacity(parts.len()));
         let mut flying = 0;
         for part in parts {
-            let [l, t, r, b] = part.rect;
-            let to = [(l + r) / 2.0 - wide, (t + b) / 2.0 - tall, (r - l) / 2.0, (b - t) / 2.0];
+            let place =
+                |[l, t, r, b]: [f32; 4]| [(l + r) / 2.0 - wide, (t + b) / 2.0 - tall, (r - l) / 2.0, (b - t) / 2.0];
+            let to = place(part.rect);
             let same = |at: &usize| old[*at].as_ref().is_some_and(|live| live.part.id == part.id);
             let known = (next..count).chain(0..next).find(same);
             next = known.map_or(next, |at| at + 1);
@@ -358,11 +369,12 @@ impl Bubble {
                 }
                 Live { part, picture: text, leaving: false, sliding: false, clip: None, ..live }
             } else {
+                let (from, alpha) = part.grows_from.map_or((to, 0.0), |from| (place(from), 1.0));
                 Live {
                     part,
                     picture: text,
-                    place: to.map(|to| spring(to, FLY)),
-                    alpha: spring(0.0, FADE),
+                    place: from.map(|from| spring(from, FLY)),
+                    alpha: spring(alpha, FADE),
                     leaving: false,
                     sliding: false,
                     clip: None,
@@ -514,8 +526,21 @@ impl Bubble {
         let alpha = self.cursor_alpha.x.clamp(0.0, 1.0);
         let (l, t) = self.corner();
         let [a, b, c, d] = self.cursor.map(|edge| edge.x * self.scale);
-        let clip = self.free()?;
+        let clip = both(self.free()?, self.lid_at().map_or(EVERYWHERE, |(_, rect)| rect));
         (alpha > 0.0).then_some(([l + a, t + b, l + c, t + d], clip, alpha))
+    }
+
+    /// The number of the bed of a menu among the parts, and where it is now, in pixels.
+    fn lid_at(&self) -> Option<(usize, [f32; 4])> {
+        let at = self.parts.iter().position(|live| Some(live.part.id) == self.lid)?;
+        let ((l, t), half, s) = (self.corner(), self.half(), self.scale);
+        let [x, y, w, h] = self.parts[at].place.map(|spring| spring.x);
+        Some((at, around(l + (half.0 + x) * s, t + (half.1 + y) * s, w.max(0.0) * s, h.max(0.0) * s)))
+    }
+
+    /// The part right above which the highlight lies. `None`: it is below all of them.
+    pub fn lid(&self) -> Option<PartId> {
+        self.lid
     }
 
     /// The drop of glass around what is chosen while the bar is grown: where it is, and how
@@ -546,7 +571,8 @@ impl Bubble {
             .map(|view| view.map(|([a, b, c, d], _)| both([l + a * s, t + b * s, l + c * s, t + d * s], whole)));
         let held = self.held.as_ref().filter(|held| held.dragging);
         let middle = (self.place[0].x, self.place[1].x);
-        self.parts.iter().filter_map(move |live| {
+        let lid = self.lid_at();
+        self.parts.iter().enumerate().filter_map(move |(n, live)| {
             let up = self.up(&live.part);
             let [x, y, w, h] = live.place.map(|spring| spring.x);
             let (w, h) = (w.max(0.0) * s, h.max(0.0) * s);
@@ -558,6 +584,7 @@ impl Bubble {
             } else {
                 live.part.scrolls.filter(|_| !free).and_then(|n| views[n]).unwrap_or(whole)
             };
+            let clip = lid.filter(|(lid, _)| n > *lid).map_or(clip, |(_, bed)| both(clip, bed));
             let seen = rect[1] < clip[3] && rect[3] > clip[1];
             let alpha = live.alpha.x.clamp(0.0, 1.0);
             seen.then_some(Shown { part: &live.part, picture: live.picture, rect, clip, alpha })
