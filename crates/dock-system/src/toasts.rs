@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dock_core::toasts::{Kind, Part, Press, Says, Toast, is_call, own, toasts};
+use dock_core::toasts::{Kind, Part, Press, Says, Toast, is_its_own, own, toasts};
 use windows::{
     Win32::{
         Foundation::{COLORREF, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
@@ -58,8 +58,11 @@ const AGAIN: Duration = Duration::from_millis(150);
 /// has passed nothing of the app counts as gone.
 const REOPENS: Duration = Duration::from_millis(400);
 /// An app that uses its window again may show it with the last message still in it. That one is
-/// only told again if nothing else has come for so long.
-const OLD_WORDS: Duration = Duration::from_millis(700);
+/// only told again if nothing else has come for so long since it could be read: some take their
+/// time after a long rest.
+const OLD_WORDS: Duration = Duration::from_millis(1500);
+/// And for so long if not even its size has changed, which Zalo sets anew for each message.
+const OLD_WINDOW: Duration = Duration::from_secs(5);
 /// A hidden window of an app that cannot be read is given back after this.
 const UNREAD: Duration = Duration::from_millis(1000);
 /// While its program is busy that does not count, for so long. What has been read already stays.
@@ -98,7 +101,7 @@ fn hwnd(window: isize) -> HWND {
     HWND(window as *mut c_void)
 }
 
-fn class_of(window: HWND) -> String {
+pub(crate) fn class_of(window: HWND) -> String {
     let mut class = [0; 40];
     // SAFETY: A plain question; the buffer carries its length.
     let count = unsafe { GetClassNameW(window, &mut class) } as usize;
@@ -419,10 +422,34 @@ fn is_old(old: &str, text: &str) -> bool {
     text.is_empty() || text == old
 }
 
+/// Whether a window that shows its last message again may still get another one. `size`: as it
+/// was then and is now. `read`: how long it can be read already.
+fn may_change((then, now): (Size, Size), read: Duration) -> bool {
+    read < if then == now { OLD_WINDOW } else { OLD_WORDS }
+}
+
+/// What was told as the same words once more may have been the old ones after all. If others come
+/// so soon after them they take their place, and never stand beside them.
+const DOUBT: Duration = Duration::from_secs(10);
+/// The name and the words may change one after the other. Only what stands there for so long is told.
+const SETTLES: Duration = Duration::from_millis(60);
+
+type Size = (i32, i32);
+
+/// `(0, 0)` for one that is gone.
+fn size_of_window(window: isize) -> Size {
+    let mut at = RECT::default();
+    // SAFETY: Writes to a valid place.
+    let _ = unsafe { GetWindowRect(hwnd(window), &mut at) };
+    (at.right - at.left, at.bottom - at.top)
+}
+
 /// A window with notifications in it.
 struct Open {
     window: isize,
     came: Instant,
+    /// Since when it can be read.
+    read: Option<Instant>,
     /// Since when there is nothing to read.
     since: Instant,
     /// The program that draws it itself, and what the user calls that.
@@ -430,16 +457,40 @@ struct Open {
     says: Option<Says>,
     toasts: Vec<Toast>,
     parts: Vec<IUIAutomationElement>,
-    /// The last message in it from the time before, until there is another.
-    old: Option<String>,
+    /// The last message in it from the time before, and its size then, until there is another.
+    old: Option<(String, Size)>,
+    /// The number of the message in it.
+    number: u64,
+    /// When the last message was told once more, as nothing else came.
+    doubt: Option<Instant>,
+    /// What was read last and is not told yet, and since when it is there.
+    settles: Option<(u64, Instant)>,
+    /// Whether Windows shows it itself now, over what fills the screen.
+    over: bool,
     /// Whether it is the frame for the notifications of Windows, with none in it.
     bare: bool,
 }
 
 impl Open {
-    fn new(window: isize, own: Option<(String, String)>, old: Option<String>) -> Self {
+    fn new(window: isize, own: Option<(String, String)>, old: Option<(String, Size)>) -> Self {
         let (now, toasts, parts) = (Instant::now(), Vec::new(), Vec::new());
-        Self { window, came: now, since: now, own, says: None, toasts, parts, old, bare: false }
+        let (number, doubt, settles) = (0, None, None);
+        Self {
+            window,
+            came: now,
+            read: None,
+            since: now,
+            own,
+            says: None,
+            toasts,
+            parts,
+            old,
+            number,
+            doubt,
+            settles,
+            over: false,
+            bare: false,
+        }
     }
 
     /// Reads it anew. Returns whether it is worth another look.
@@ -459,7 +510,7 @@ impl Open {
             return true;
         }
         let parts: Vec<Part> = read.iter().map(|(part, _)| part.clone()).collect();
-        if self.own.is_some() && is_call(&parts) {
+        if self.own.as_ref().is_some_and(|(exe, _)| is_its_own(&parts, exe)) {
             // That one is for the app itself, and it must not wait.
             hide(hwnd(self.window), false);
         }
@@ -468,13 +519,29 @@ impl Open {
             Some((exe, app)) => own(&parts, exe, app).into_iter().collect(),
         };
         let half = self.own.is_some() && is_half(self.toasts.first(), found.first());
-        let old = self.old.as_ref().is_some_and(|old| found.first().is_some_and(|toast| is_old(old, &toast.text)));
-        if half || old && self.came.elapsed() < OLD_WORDS {
+        let old = self.old.as_ref().filter(|(old, _)| found.first().is_some_and(|toast| is_old(old, &toast.text)));
+        let old = old.is_some_and(|(_, size)| {
+            // Not since it came: an app that wakes up slowly shows the old one only then.
+            may_change((*size, size_of_window(self.window)), self.read.get_or_insert_with(Instant::now).elapsed())
+        });
+        if half || old {
             self.since = Instant::now();
             return true;
         }
-        if !found.is_empty() {
-            self.old = None;
+        if let Some(toast) = found.first().filter(|_| self.own.is_some()) {
+            if self.is_unsettled(toast.key) {
+                self.since = Instant::now();
+                return true;
+            }
+            self.doubt =
+                self.old.take().filter(|(old, _)| is_old(old, &toast.text)).map(|_| Instant::now()).or(self.doubt);
+        }
+        if self.own.is_none() && found.iter().any(|toast| toast.urgent) {
+            // The dock is not there over a film, so Windows shows an alarm or a call then.
+            self.over = is_busy();
+            hide(hwnd(self.window), !self.over);
+        } else {
+            self.over = false;
         }
         self.bare = self.own.is_none() && found.is_empty() && parts.iter().any(|part| part.id == FRAME);
         if self.own.is_some() {
@@ -499,12 +566,25 @@ impl Open {
         true
     }
 
+    /// Whether this came only now, and may still change.
+    fn is_unsettled(&mut self, said: u64) -> bool {
+        if self.says.as_ref().is_some_and(|says| says.is(said)) {
+            self.settles = None;
+            return false;
+        }
+        let (_, since) = *self.settles.insert(match self.settles {
+            Some(known) if known.0 == said => known,
+            _ => (said, Instant::now()),
+        });
+        let unsettled = since.elapsed() < SETTLES;
+        self.settles = self.settles.filter(|_| unsettled);
+        unsettled
+    }
+
     /// A key of its own for each message of an app, whatever it says.
     fn key(&mut self, said: u64) -> u64 {
-        let (mut at, now) = (RECT::default(), Instant::now());
-        // SAFETY: Writes to a valid place; a window that is gone has no size.
-        let _ = unsafe { GetWindowRect(hwnd(self.window), &mut at) };
-        let size = (at.right - at.left, at.bottom - at.top);
+        let (now, size) = (Instant::now(), size_of_window(self.window));
+        let same = self.says.as_ref().is_some_and(|says| says.is(said));
         let new = match &mut self.says {
             Some(says) => says.is_new(said, size, now),
             none => {
@@ -512,8 +592,12 @@ impl Open {
                 true
             }
         };
-        MESSAGES.set(MESSAGES.get() + u64::from(new));
-        MESSAGES.get()
+        // The first one leaves the doubt to the next, and the same words are always one more.
+        if self.number == 0 || new && (same || self.doubt.take().is_none_or(|since| since.elapsed() >= DOUBT)) {
+            MESSAGES.set(MESSAGES.get() + 1);
+            self.number = MESSAGES.get();
+        }
+        self.number
     }
 
     fn press(&self, toast: &Toast, what: Press) -> Result<()> {
@@ -597,7 +681,7 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
     // Since when an app shows nothing any more of what it has told.
     let mut closed: Option<Instant> = None;
     // The last message in each window of an app: it may be there still when that opens again.
-    let mut said: HashMap<isize, String> = HashMap::new();
+    let mut said: HashMap<isize, (String, Size)> = HashMap::new();
     // The window of Windows that takes no new ones.
     let mut stuck: Option<isize> = None;
     // New windows, and those that may be of an app which the user does not know of yet.
@@ -605,13 +689,14 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
     let mut passing: Vec<(isize, Instant, String)> = Vec::new();
     loop {
         let heard = HEARD.with_borrow(|all| !all.is_empty());
-        let wait = if heard || !new.is_empty() || open.iter().any(|open| open.toasts.is_empty()) {
-            FIRST.as_millis() as u32
-        } else if !open.is_empty() || closed.is_some() {
-            AGAIN.as_millis() as u32
-        } else {
-            u32::MAX
-        };
+        let wait =
+            if heard || !new.is_empty() || open.iter().any(|open| open.toasts.is_empty() || open.settles.is_some()) {
+                FIRST.as_millis() as u32
+            } else if !open.is_empty() || closed.is_some() {
+                AGAIN.as_millis() as u32
+            } else {
+                u32::MAX
+            };
         let mut msg = MSG::default();
         // SAFETY: Waits and takes this thread's own messages; the hook is called meanwhile.
         unsafe {
@@ -636,7 +721,7 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
                     for window in ready.into_iter().filter(|window| answers(*window)) {
                         let parts = reader.read(window).unwrap_or_default().into_iter().map(|(part, _)| part);
                         if let Some(last) = own(&parts.collect::<Vec<_>>(), "", &name_of(None, &exe_of(window))) {
-                            said.insert(window.0 as isize, last.text);
+                            said.insert(window.0 as isize, (last.text, size_of_window(window.0 as isize)));
                         }
                     }
                 }
@@ -718,11 +803,12 @@ fn listen(asked: &Receiver<Ask>, on: &dyn Fn(Heard)) -> Result<()> {
             if let (Some(_), Some(toast)) = (&open.own, open.toasts.first())
                 && !toast.text.is_empty()
             {
-                said.insert(open.window, toast.text.clone());
+                said.insert(open.window, (toast.text.clone(), size_of_window(open.window)));
             }
             stays
         });
-        let mut now: Vec<Toast> = open.iter().flat_map(|open| open.toasts.iter().cloned()).collect();
+        let mut now: Vec<Toast> =
+            open.iter().filter(|open| !open.over).flat_map(|open| open.toasts.iter().cloned()).collect();
         let is_closed = |toast: &&Toast| !toast.exe.is_empty() && now.iter().all(|now| now.exe != toast.exe);
         let left: Vec<Toast> = told.iter().filter(is_closed).cloned().collect();
         let waits = open.iter().any(|open| open.old.is_some());
@@ -815,6 +901,36 @@ mod tests {
         assert!(!is_half(Some(&whole), Some(&toast("Mai", "two"))) && !is_half(Some(&whole), Some(&toast("An", ""))));
         assert!(!is_half(None, Some(&half)) && !is_half(Some(&whole), None) && !is_half(Some(&half), Some(&half)));
         assert!(is_old("one", "one") && is_old("one", "") && !is_old("one", "two"));
+    }
+
+    #[test]
+    fn an_app_that_wakes_up_slowly_has_time_for_its_new_message() {
+        let (same, grown) = (((622, 149), (622, 149)), ((622, 149), (624, 149)));
+        let at = Duration::from_millis;
+        // Nothing was done to the window yet: what is in it is the old one.
+        assert!(may_change(same, at(4000)) && !may_change(same, at(5000)));
+        // The size came first, the words follow. If they do not, somebody wrote the same again.
+        assert!(may_change(grown, at(1400)) && !may_change(grown, at(1500)));
+    }
+
+    #[test]
+    fn a_message_soon_after_the_last_one_was_told_again_takes_its_place() {
+        let mut open = Open::new(0, None, None);
+        open.doubt = Some(Instant::now());
+        let old = open.key(1);
+        assert_eq!((open.key(1), open.key(2)), (old, old));
+        // What follows is news of its own.
+        assert!(open.key(3) != old);
+        // The same words once more are no correction, even while in doubt.
+        let mut open = Open::new(0, None, None);
+        (open.doubt, open.number) = (Some(Instant::now()), 1);
+        open.says = Instant::now().checked_sub(Duration::from_secs(1)).map(|then| Says::new(1, (5, 5), then));
+        let first = open.key(1);
+        thread::sleep(Duration::from_millis(320));
+        assert!(open.key(1) != first);
+        // Without a doubt every message is.
+        let mut open = Open::new(0, None, None);
+        assert!(open.key(1) != open.key(2));
     }
 
     #[test]

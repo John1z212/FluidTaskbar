@@ -194,7 +194,7 @@ impl CardStage {
             brush: Brush::new(device)?,
             timer: Timer::new(device)?,
             // Below the pictures Windows itself draws in the window.
-            surface: Surface::new(device, hwnd, false, 0, size)?,
+            surface: Surface::new(device, hwnd, false, (0, 0), size)?,
             place,
             last: None,
             takes: 0.0,

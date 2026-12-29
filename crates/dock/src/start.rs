@@ -38,6 +38,7 @@ use crate::{
     menus::open_file,
     news::{News, tell},
     page::{Does, Then},
+    panels::Panel,
     sources::later,
     start_page::{BOTTOM, COLUMNS, GROUP, ICON, L, STEP, TILE, TOP},
     text_field::TextField,
@@ -131,6 +132,8 @@ pub struct Start {
     pub user: String,
     pub can_rest: (bool, bool),
     pub over: Over,
+    /// In how many minutes the computer is to be turned off, as typed into that menu.
+    pub minutes: TextField,
     /// Whether letters choose in the menu of the power button: it came from the one of Windows and X.
     pub letters: bool,
     pub icons: HashMap<AppKey, SpriteKey>,
@@ -161,6 +164,11 @@ impl Start {
     /// Whether what is typed is looked for, and not the name of a group.
     pub fn is_finding(&self) -> bool {
         !self.field.text().trim().is_empty() && !self.is_renaming()
+    }
+
+    /// The minutes that were typed, up to a day of them.
+    pub fn minutes(&self) -> Option<u32> {
+        self.minutes.text().parse().ok().filter(|minutes| (1..=24 * 60).contains(minutes))
     }
 
     pub fn typing(&mut self) -> &mut TextField {
@@ -309,7 +317,7 @@ impl Content {
     /// What was typed is something else now: what was found for the old text goes, and a new
     /// question is asked.
     pub fn start_changed(&mut self) {
-        self.start.over = Over::Nothing;
+        (self.start.over, self.start.minutes) = Default::default();
         self.panels.wake_caret();
         let options = &self.config.options;
         let everything = options[Toggle::Everything].then_some(options[Toggle::Home]);
@@ -363,7 +371,15 @@ impl Content {
     pub fn lay_over(&mut self, over: Over) -> Then {
         let over = if self.start.over == over { Over::Nothing } else { over };
         (self.start.over, self.start.letters, self.panels.typed) = (over, false, true);
+        self.start.minutes = TextField::default();
         Then::Stay
+    }
+
+    /// The menu of the power button, from somewhere else.
+    pub fn open_powers(&mut self) -> Then {
+        self.panels.open = Some(Panel::Start);
+        self.begin_start();
+        self.lay_over(Over::Powers)
     }
 
     /// One step back, or out of Start.
@@ -393,6 +409,10 @@ impl Content {
         if self.start.is_renaming() {
             return Some(Rc::new(Content::finish_name));
         }
+        // Whatever is chosen in the menu, a wrong number must not restart the computer.
+        if !self.start.minutes.text().is_empty() {
+            return Some(Rc::new(Content::set_minutes));
+        }
         let does = self.panels.bubble.key(Key::Enter)?;
         let how = match (ctrl, shift) {
             (false, _) => How::Plain,
@@ -405,6 +425,17 @@ impl Content {
             content.start.how = How::Plain;
             then
         }))
+    }
+
+    /// The computer is turned off in as many minutes as were typed, whatever was set before.
+    pub fn set_minutes(&mut self) -> Then {
+        if let Some(minutes) = self.start.minutes() {
+            self.start.minutes = TextField::default();
+            let known = self.touch();
+            known.off = None;
+            known.put_off(Some(minutes));
+        }
+        Then::Stay
     }
 
     /// The group has the name that was typed.

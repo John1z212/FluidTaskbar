@@ -154,8 +154,8 @@ pub(crate) struct Soft {
     small: Layer,
     across: Layer,
     pub(crate) bar: Layer,
-    /// Finer, for the drop. Made only once the drop shows.
-    drop: Layer,
+    /// Finer, for the drop. There is none before one shows.
+    drop: Option<Layer>,
     /// The blur `drop` still waits for.
     drop_due: Option<f32>,
     rect: Rect,
@@ -189,10 +189,10 @@ pub struct Glass {
 }
 
 impl Glass {
-    /// `top` is how far below the top of the window the picture begins.
-    pub fn new(device: &Device, hwnd: HWND, top: i32, size: (u32, u32)) -> Result<Self> {
+    /// `at`: how far right of the window's left edge and below its top the picture begins.
+    pub fn new(device: &Device, hwnd: HWND, at: (i32, i32), size: (u32, u32)) -> Result<Self> {
         Ok(Self {
-            surface: Surface::new(device, hwnd, true, top, size)?,
+            surface: Surface::new(device, hwnd, true, at, size)?,
             copy: Pen::new(device, code!("cover"), code!("copy"), Reads::Mirrored)?,
             blur: Pen::new(device, code!("cover"), code!("blur"), Reads::Mirrored)?,
             glass: Pen::new(device, code!("cover"), code!("glass"), Reads::Mirrored)?,
@@ -212,9 +212,9 @@ impl Glass {
         Ok(())
     }
 
-    /// Draws into a part of the window that begins at `top` and has this size from now on.
-    pub fn place(&mut self, top: i32, size: (u32, u32)) -> Result<()> {
-        self.surface.place(top, size)?;
+    /// Draws into a part of the window that begins there and has this size from now on.
+    pub fn place(&mut self, at: (i32, i32), size: (u32, u32)) -> Result<()> {
+        self.surface.place(at, size)?;
         (self.dirty, self.last) = (Dirty::default(), None);
         Ok(())
     }
@@ -237,12 +237,8 @@ impl Glass {
         let mut soft = match self.soft.take().filter(|soft| soft.size == size) {
             Some(soft) => soft,
             None => {
-                let layer = || -> Result<Layer> {
-                    let tex = self.device.texture(size, Levels::Empty(1), true)?;
-                    Ok(Layer { target: self.device.target(&tex)?, view: self.device.view(&tex)? })
-                };
-                let (small, across, bar, drop) = (layer()?, layer()?, layer()?, layer()?);
-                Soft { small, across, bar, drop, drop_due: None, rect, size }
+                let (small, across, bar) = (self.layer(size)?, self.layer(size)?, self.layer(size)?);
+                Soft { small, across, bar, drop: None, drop_due: None, rect, size }
             }
         };
         soft.rect = rect;
@@ -250,6 +246,11 @@ impl Glass {
         self.soft = Some(soft);
         self.frost(frost, scale);
         Ok(())
+    }
+
+    fn layer(&self, size: (u32, u32)) -> Result<Layer> {
+        let tex = self.device.texture(size, Levels::Empty(1), true)?;
+        Ok(Layer { target: self.device.target(&tex)?, view: self.device.view(&tex)? })
     }
 
     /// Softens the picture behind the glass anew. Does nothing before the first `prepare`.
@@ -308,7 +309,9 @@ impl Glass {
         if p.drop_alpha > 0.0
             && let Some(sigma) = soft.drop_due.take()
         {
-            self.soften(soft, &soft.drop, sigma);
+            let drop = soft.drop.take().map_or_else(|| self.layer(soft.size), Ok)?;
+            self.soften(soft, &drop, sigma);
+            soft.drop = Some(drop);
         }
         self.glass.set(&GlassNumbers::new(p, soft.rect, window));
         onto(&self.device, &self.surface.target);
@@ -318,7 +321,7 @@ impl Glass {
             // SAFETY: A live target of this device.
             unsafe { self.device.ctx.ClearView(&self.surface.target, &[0.0; 4], Some(&[native(areas.draw)])) };
         }
-        let pictures = [Some(soft.bar.view.clone()), Some(soft.drop.view.clone())];
+        let pictures = [&soft.bar, soft.drop.as_ref().unwrap_or(&soft.bar)].map(|layer| Some(layer.view.clone()));
         for part in parts.into_iter().flatten() {
             self.glass.draw(part, part, &pictures, 3);
         }
@@ -529,7 +532,7 @@ mod tests {
         /// `times` as large as usual.
         fn on(device: Device, times: u32) -> Self {
             let (w, h) = (SIZE.0 * times, SIZE.1 * times);
-            let mut glass = Glass::new(&device, window((w, h)), 0, (w, h)).unwrap();
+            let mut glass = Glass::new(&device, window((w, h)), (0, 0), (w, h)).unwrap();
             let colours = (0..w * h).flat_map(|n| {
                 let (x, y) = (n % w, n / w);
                 let stripe = if (x / 24 + y / 24) % 2 == 0 { 60 } else { 0 };

@@ -35,9 +35,9 @@ pub(crate) struct Surface {
     pub chain: IDXGISwapChain1,
     pub target: ID3D11RenderTargetView,
     pub size: (u32, u32),
-    /// The chain is a new one that belongs this far below the top of the window, and takes
-    /// the old one's place with its first frame.
-    due: Option<f32>,
+    /// The chain is a new one that belongs this far from the left and the top of the window, and
+    /// takes the old one's place with its first frame.
+    due: Option<(i32, i32)>,
     /// It is shown so many times as large as it is.
     stretch: f32,
     composition: IDCompositionDevice,
@@ -47,9 +47,9 @@ pub(crate) struct Surface {
 }
 
 impl Surface {
-    /// Begins `top` below the top of the window. `above`: in front of the pictures Windows
+    /// Begins `at` this place, measured from the corner of the window. `above`: in front of the pictures Windows
     /// itself draws in the window.
-    pub fn new(device: &Device, hwnd: HWND, above: bool, top: i32, size: (u32, u32)) -> Result<Self> {
+    pub fn new(device: &Device, hwnd: HWND, above: bool, at: (i32, i32), size: (u32, u32)) -> Result<Self> {
         let (chain, target) = chain(device, size)?;
         // SAFETY: `hwnd` is a live window of this thread, everything else is made here.
         unsafe {
@@ -57,23 +57,23 @@ impl Surface {
             let window = composition.CreateTargetForHwnd(hwnd, above)?;
             let visual = composition.CreateVisual()?;
             window.SetRoot(&visual)?;
-            let (device, due) = (device.clone(), Some(top as f32));
+            let (device, due) = (device.clone(), Some(at));
             Ok(Self { device, chain, target, size, due, stretch: 1.0, composition, visual, _window: window })
         }
     }
 
     /// Lies elsewhere in the window from the next frame on. The old picture stays until
     /// then, so nothing blinks.
-    pub fn place(&mut self, top: i32, size: (u32, u32)) -> Result<()> {
+    pub fn place(&mut self, at: (i32, i32), size: (u32, u32)) -> Result<()> {
         (self.chain, self.target) = chain(&self.device, size)?;
-        (self.size, self.due) = (size, Some(top as f32));
+        (self.size, self.due) = (size, Some(at));
         Ok(())
     }
 
     /// Has another size from the next frame on, and takes up as much of the window as before.
     pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
         let stretch = self.stretch * self.size.0 as f32 / size.0 as f32;
-        self.place(0, size)?;
+        self.place((0, 0), size)?;
         self.stretch = stretch;
         Ok(())
     }
@@ -92,9 +92,10 @@ impl Surface {
         // SAFETY: Live objects; `rect` outlives the call. Presenting unbinds the target.
         unsafe {
             self.chain.Present1(0, DXGI_PRESENT(0), &only).ok()?;
-            if let Some(top) = self.due.take() {
+            if let Some((left, top)) = self.due.take() {
                 self.visual.SetContent(&self.chain)?;
-                self.visual.SetOffsetY2(top)?;
+                self.visual.SetOffsetX2(left as f32)?;
+                self.visual.SetOffsetY2(top as f32)?;
                 if self.stretch != 1.0 {
                     let by = self.stretch;
                     self.visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;

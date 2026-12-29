@@ -29,7 +29,7 @@ use dock_core::{
 };
 use dock_render::{Quad, SpriteKey, Sprites, TextLine};
 use dock_system::{
-    actions::{open, press_windows},
+    actions::press_windows,
     clipboard::set_clipboard_text,
     com::aside,
     home::{data_dir, keep_spare},
@@ -102,6 +102,8 @@ pub struct Shelf {
     pub calls: Option<(u128, bool)>,
     /// The user says when the tokens of Claude for a week come back.
     pub sets_week: bool,
+    /// The Wi-Fi and the Bluetooth that the airplane mode has turned off.
+    pub grounded: [bool; 2],
     /// Whether this name has been looked for, and what was found last. `None` inside if the
     /// net does not answer.
     pub asked: bool,
@@ -155,6 +157,7 @@ impl Shelf {
             auto: true,
             calls: None,
             sets_week: false,
+            grounded: [false; 2],
             asked: false,
             cities: None,
             sorts: false,
@@ -231,23 +234,11 @@ impl Drop for Shelf {
 }
 
 /// What a click on a widget does that needs no panel.
-pub fn at_once(widget: Widget, content: &mut Content) -> Option<Then> {
-    let shelf = &mut content.shelf;
-    match widget {
-        Widget::Mic => shelf.mute_mic(!shelf.known.mix.mic?),
-        Widget::Theme => shelf.go_dark(!shelf.known.dark),
-        Widget::Awake => shelf.stay_awake(!shelf.known.awake),
-        Widget::Desktop => {
-            press_windows(Some(VK_D));
-            return Some(Then::Leave);
-        }
-        Widget::Shot => {
-            open("ms-screenclip:", |_| {});
-            return Some(Then::Leave);
-        }
-        _ => return None,
-    }
-    Some(Then::Stay)
+pub fn at_once(widget: Widget) -> Option<Then> {
+    (widget == Widget::Desktop).then(|| {
+        press_windows(Some(VK_D));
+        Then::Leave
+    })
 }
 
 fn keep_spare_too() {
@@ -323,7 +314,7 @@ impl Content {
 
     /// Adds up how long each app is in use, unless `nobody` is there.
     fn mind_usage(&mut self, nobody: bool) {
-        let on = self.config.widgets.place(Widget::Usage) != Place::Off;
+        let on = self.config.widgets.place(Widget::System) != Place::Off;
         let front = self.front.filter(|_| on && !nobody);
         let app = front.and_then(|front| self.apps.list().iter().find(|app| app.windows.contains(&front)));
         let Shelf { known, follows, unwritten, .. } = &mut self.shelf;
@@ -410,6 +401,14 @@ impl Content {
         self.change(|desk| desk.add_city(name));
         self.shelf.read_again(Widget::Cities);
         self.type_anew();
+    }
+
+    /// The files at hand that are still there. The last comes first: left on the dock again they
+    /// stand as they did.
+    pub fn files_at_hand(&self) -> Vec<PathBuf> {
+        let known = &self.shelf.known;
+        let files = known.things.files.iter().rev().map(|file| &file.it);
+        files.filter(|file| !known.missing.contains(file)).cloned().collect()
     }
 
     pub fn add_files(&mut self, files: Vec<PathBuf>) {
@@ -692,7 +691,7 @@ impl Content {
             self.shelf.ask_music(Wish::PlayPause);
             return false;
         }
-        at_once(widget, self).is_none()
+        at_once(widget).is_none()
     }
 
     /// The wheel turned over the bar.

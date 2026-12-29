@@ -1,9 +1,7 @@
-//! Where the dock keeps its files, the spare copy of the user's own ones in AppData, and what
-//! it writes down: `data/dock.log`.
+//! Where the dock keeps its files, and the spare copy of the user's own ones in AppData.
 
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -11,15 +9,13 @@ use std::{
     },
 };
 
-use windows::{Win32::System::SystemInformation::GetLocalTime, core::HSTRING};
+use windows::core::HSTRING;
 
 use crate::log;
 
 /// Whether this program runs beside the dock in use, to try things.
 static TEST_COPY: AtomicBool = AtomicBool::new(false);
-/// The log starts anew beyond this many bytes; the one before is kept.
-const LIMIT: u64 = 512 * 1024;
-/// What the user has made. Not the log, nor what the dock can find out again.
+/// What the user has made. Not what the dock can find out again.
 const OWN: [&str; 4] = [SETTINGS, "desk.json", "clocks.json", "usage.json"];
 const SETTINGS: &str = "config.json";
 /// The shortcuts that were dropped on the dock.
@@ -106,28 +102,6 @@ fn copy_own(from: &Path, to: &Path, over: bool) -> io::Result<()> {
 /// Where the user's own taskbar setting waits while the taskbar is hidden.
 pub fn taskbar_backup() -> io::Result<PathBuf> {
     Ok(data_dir()?.join("taskbar-original"))
-}
-
-/// Writes one line down, like `println!`. Never titles, texts or names of the user's things.
-#[macro_export]
-macro_rules! log {
-    ($($text:tt)+) => { $crate::home::line(&format!($($text)+)) };
-}
-
-/// A log that cannot be written is no reason to stop.
-pub fn line(text: &str) {
-    let Ok(dir) = data_dir() else { return };
-    let file = dir.join("dock.log");
-    if fs::metadata(&file).is_ok_and(|about| about.len() > LIMIT) {
-        let _ = fs::rename(&file, dir.join("dock.old.log"));
-    }
-    // SAFETY: Only reads the clock.
-    let t = unsafe { GetLocalTime() };
-    let day = format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay);
-    let time = format!("{:02}:{:02}:{:02}.{:03}", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(file) {
-        let _ = writeln!(file, "{day} {time} [{}] {text}", std::process::id());
-    }
 }
 
 #[cfg(test)]

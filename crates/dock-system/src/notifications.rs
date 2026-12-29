@@ -5,18 +5,21 @@
 //! program has turned that off for all apps to show them itself.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     env::var_os,
-    ffi::{CStr, c_void},
+    ffi::{CStr, CString, c_void},
     fs, io,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
-use dock_core::notes::Note;
+use dock_core::{
+    notes::{Note, Ways},
+    speech::say,
+};
 use windows::{
     UI::Notifications::{
         KnownNotificationBindings,
@@ -30,7 +33,12 @@ use windows::{
     core::Result,
 };
 
-use crate::{log, quiet::is_quiet, toasts::is_busy};
+use crate::{
+    activate::{Tellers, ways_of},
+    log,
+    quiet::is_quiet,
+    toasts::is_busy,
+};
 
 /// The dock has better things to do when it starts.
 const FIRST: Duration = Duration::from_secs(3);
@@ -38,8 +46,15 @@ const FIRST: Duration = Duration::from_secs(3);
 const OFTEN: Duration = Duration::from_millis(500);
 /// Windows writes many times for one notification.
 const SETTLE: Duration = Duration::from_millis(150);
-/// What is older is no news any more.
+/// What is older is no news any more when the dock starts, and later on.
 const NEW: Duration = Duration::from_secs(10);
+const LATE: Duration = Duration::from_secs(60);
+/// While Windows takes no notifications, as it asks for a password or shows a film, new ones wait
+/// here for so long. This often the dock looks whether that is over.
+const WAITS: Duration = Duration::from_secs(60);
+const AGAIN: Duration = Duration::from_secs(1);
+/// One that Windows does not give out is asked for this often.
+const TRIES: u8 = 5;
 
 /// One that has just come, and that the user may be shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +62,9 @@ pub struct Fresh {
     pub id: u32,
     /// Windows itself does not show it.
     pub unshown: bool,
+    /// An alarm or a call. It also comes to a user who wants quiet, and waits for as long as it
+    /// is there.
+    pub urgent: bool,
 }
 
 /// What Windows does with a new one.
@@ -59,10 +77,38 @@ enum Shows {
     NotThis,
 }
 
+/// One in the file of Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Listed {
+    id: u32,
+    shows: Shows,
+    /// When it came. An app may say something else to the user.
+    at: Option<SystemTime>,
+}
+
+/// Those that have not been told of yet.
+#[derive(Default)]
+struct Waiting(Vec<(Fresh, Instant)>);
+
+impl Waiting {
+    /// Those that can be shown now. When the user wants quiet most never are.
+    fn due(&mut self, quiet: bool, busy: bool, now: Instant) -> Vec<Fresh> {
+        self.0.retain(|(one, since)| one.urgent || !quiet && now.duration_since(*since) < WAITS);
+        if busy { Vec::new() } else { std::mem::take(&mut self.0).into_iter().map(|(one, _)| one).collect() }
+    }
+}
+
 enum Ask {
     Look,
     Remove(u32),
     Clear,
+}
+
+/// Whether an app only puts there again what it has said long ago, in place of `gone`. Most tell
+/// Windows to be silent about that, but not in a way that others can see.
+fn is_again(note: &Note, gone: &[Note]) -> bool {
+    let same = |old: &&Note| (&old.app_id, &old.title, &old.text) == (&note.app_id, &note.title, &note.text);
+    gone.iter().filter(same).any(|old| note.at.duration_since(old.at).is_ok_and(|age| age > LATE))
 }
 
 /// Reads on a thread of its own.
@@ -124,7 +170,9 @@ fn work(asked: &Receiver<Ask>, look: &Sender<Ask>, on: &dyn Fn(Option<Vec<Note>>
         log!("notes: their numbers cannot be read, they are only looked for when the list is opened");
     }
     let mut known: BTreeMap<u32, Option<Note>> = BTreeMap::new();
-    let mut told = None;
+    // How often Windows has not given out what is in its list.
+    let mut failed: HashMap<u32, u8> = HashMap::new();
+    let (mut waiting, mut told, mut tellers) = (Waiting::default(), None, Tellers::default());
     let mut next = Ask::Look;
     loop {
         match next {
@@ -132,26 +180,46 @@ fn work(asked: &Receiver<Ask>, look: &Sender<Ask>, on: &dyn Fn(Option<Vec<Note>>
             Ask::Remove(id) => drop(listener.RemoveNotification(id)),
             Ask::Clear => drop(listener.ClearNotifications()),
         }
-        let mut fresh = Vec::new();
         let list = if allowed(&listener) {
-            let slow = || Ok(numbers(&listener)?.into_iter().map(|id| (id, Shows::Yes)).collect());
+            let slow = || {
+                let listed = |id| Listed { id, shows: Shows::Yes, at: None };
+                Ok(numbers(&listener)?.into_iter().map(listed).collect())
+            };
             match store.as_deref().and_then(numbers_in).map_or_else(slow, Ok) {
-                Ok(numbers) => {
-                    known.retain(|id, _| numbers.iter().any(|(one, _)| one == id));
-                    for (id, shows) in numbers {
+                Ok(listed) => {
+                    let news = if told.is_some() { LATE } else { NEW };
+                    let gone = known.extract_if(.., |id, _| listed.iter().all(|one| one.id != *id));
+                    let gone: Vec<Note> = gone.filter_map(|(_, note)| note).collect();
+                    failed.retain(|id, _| listed.iter().any(|one| one.id == *id));
+                    for Listed { id, shows, at } in listed {
                         if known.contains_key(&id) {
                             continue;
                         }
-                        let read = |from: &UserNotificationListener| note(&from.GetNotification(id)?);
+                        let payload = store.as_deref().and_then(|store| payload_of(store, id));
+                        let mut read = |from: &UserNotificationListener| {
+                            note(&from.GetNotification(id)?, payload.as_deref(), &mut tellers)
+                        };
                         let mut said = read(&listener);
                         if said.is_err() {
                             // The service of Windows may have begun anew since.
                             listener = UserNotificationListener::Current()?;
                             said = read(&listener);
                         }
-                        let is_new = |note: &Note| note.at.elapsed().is_ok_and(|age| age < NEW);
-                        if shows != Shows::NotThis && said.as_ref().is_ok_and(is_new) {
-                            fresh.push(Fresh { id, unshown: shows == Shows::None });
+                        let tries = failed.entry(id).or_default();
+                        *tries += 1;
+                        if said.is_err() && *tries < TRIES {
+                            continue;
+                        }
+                        failed.remove(&id);
+                        let is_new = |note: &Note| at.unwrap_or(note.at).elapsed().is_ok_and(|age| age < news);
+                        let unshown = shows == Shows::None;
+                        if let Ok(note) = said.as_ref()
+                            && shows != Shows::NotThis
+                            && is_new(note)
+                            && !(unshown && is_again(note, &gone))
+                        {
+                            let fresh = Fresh { id, unshown, urgent: note.ways.urgent };
+                            waiting.0.push((fresh, Instant::now()));
                         }
                         known.insert(id, said.ok());
                     }
@@ -165,15 +233,25 @@ fn work(asked: &Receiver<Ask>, look: &Sender<Ask>, on: &dyn Fn(Option<Vec<Note>>
             known.clear();
             None
         };
-        if told.as_ref() != Some(&list) {
-            if !fresh.is_empty() && (is_quiet() == Some(true) || is_busy()) {
-                fresh.clear();
-            }
+        let fresh = if waiting.0.is_empty() {
+            Vec::new()
+        } else {
+            waiting.due(is_quiet() == Some(true), is_busy(), Instant::now())
+        };
+        if told.as_ref() != Some(&list) || !fresh.is_empty() {
             on(list.clone(), fresh);
             told = Some(list);
         }
-        let Ok(ask) = asked.recv() else { return Ok(()) };
-        next = ask;
+        next = if waiting.0.is_empty() && failed.is_empty() {
+            let Ok(ask) = asked.recv() else { return Ok(()) };
+            ask
+        } else {
+            match asked.recv_timeout(AGAIN) {
+                Ok(ask) => ask,
+                Err(RecvTimeoutError::Timeout) => Ask::Look,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        };
     }
 }
 
@@ -182,20 +260,31 @@ fn numbers(listener: &UserNotificationListener) -> Result<Vec<u32>> {
     listener.GetNotificationsAsync(NotificationKinds::Toast)?.join()?.into_iter().map(|note| note.Id()).collect()
 }
 
-fn note(from: &UserNotification) -> Result<Note> {
+/// `payload`: how its app wrote it, if that is known.
+fn note(from: &UserNotification, payload: Option<&str>, tellers: &mut Tellers) -> Result<Note> {
     let binding = from.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?;
     let texts = binding.GetTextElements()?.into_iter().map(|text| Ok(text.Text()?.to_string()));
-    let (title, text) = parts(texts.collect::<Result<_>>()?);
+    let (mut title, text) = parts(texts.collect::<Result<_>>()?);
+    if title.is_empty() {
+        // Only a picture, or nothing at all.
+        title = say("Có thông báo mới", "New notification").into();
+    }
     // Some come from no app in particular.
     let app = from.AppInfo();
     let name = app.as_ref().ok().and_then(|app| app.DisplayInfo().ok()?.DisplayName().ok());
-    let app_id = app.as_ref().ok().and_then(|app| app.AppUserModelId().ok());
+    let app_id = app.as_ref().ok().and_then(|app| app.AppUserModelId().ok()).unwrap_or_default().to_string();
+    let mut ways = payload.and_then(|payload| ways_of(payload).ok()).unwrap_or_default();
+    if ways != Ways::default() {
+        let home = || Some(PathBuf::from(app.ok()?.Package().ok()?.InstalledPath().ok()?.to_string()));
+        ways.teller = tellers.of(&app_id, home);
+    }
     Ok(Note {
         id: from.Id()?,
         app: name.unwrap_or_default().to_string(),
-        app_id: app_id.unwrap_or_default().to_string(),
+        app_id,
         title,
         text,
+        ways,
         at: time(from.CreationTime()?.UniversalTime),
     })
 }
@@ -258,34 +347,68 @@ unsafe extern "C" {
     fn sqlite3_prepare_v2(file: Handle, ask: *const u8, len: i32, question: *mut Handle, rest: *mut *const u8) -> i32;
     fn sqlite3_step(question: Handle) -> i32;
     fn sqlite3_column_int64(question: Handle, column: i32) -> i64;
+    fn sqlite3_column_blob(question: Handle, column: i32) -> *const u8;
+    fn sqlite3_column_bytes(question: Handle, column: i32) -> i32;
     fn sqlite3_finalize(question: Handle) -> i32;
     fn sqlite3_close_v2(file: Handle) -> i32;
 }
 
-/// What is asked of the file: the numbers, whether that app has its banners turned off, and
+/// What is asked of the file: the numbers, when they came, whether that app has its banners turned off, and
 /// whether nearly all have. If only some have, the user wants it so. The second one is for a
 /// Windows that keeps this elsewhere.
 const ASKS: [&CStr; 2] = [
     c"with b as (select HandlerId, Value = 0 as off from HandlerSettings where SettingKey = 's:banner')
-        select Id, coalesce((select off from b where b.HandlerId = n.HandlerId), 0),
+        select Id, ArrivalTime, coalesce((select off from b where b.HandlerId = n.HandlerId), 0),
             (select 2 * sum(off) > count(*) from b)
         from Notification n where Type = 'toast'",
-    c"select Id, 0, 0 from Notification where Type = 'toast'",
+    c"select Id, 0, 0, 0 from Notification where Type = 'toast'",
 ];
 
 /// The numbers of all notifications in the file `store`, whose name ends with a zero. What they
 /// say is for Windows to give out. Opens the file anew each time, so that nothing is ever in the
 /// way of Windows.
-fn numbers_in(store: &str) -> Option<Vec<(u32, Shows)>> {
+fn numbers_in(store: &str) -> Option<Vec<Listed>> {
     ASKS.iter().find_map(|ask| asked_of(store, ask))
 }
 
-fn asked_of(store: &str, ask: &CStr) -> Option<Vec<(u32, Shows)>> {
+fn asked_of(store: &str, ask: &CStr) -> Option<Vec<Listed>> {
+    rows_of(store, ask, |question| {
+        // SAFETY: The caller stands on a row.
+        let number = |column| unsafe { sqlite3_column_int64(question, column) };
+        let (id, ticks) = (u32::try_from(number(0)).ok()?, number(1));
+        let shows = match (number(2), number(3)) {
+            (0, _) => Shows::Yes,
+            (_, 0) => Shows::NotThis,
+            _ => Shows::None,
+        };
+        Some(Listed { id, shows, at: (ticks > 0).then(|| time(ticks)) })
+    })
+}
+
+/// One as its app wrote it: what it wants to happen with a click stands only there.
+fn payload_of(store: &str, id: u32) -> Option<String> {
+    let ask = CString::new(format!("select Payload from Notification where Id = {id} and Type = 'toast'")).ok()?;
+    let found = rows_of(store, &ask, |question| {
+        // SAFETY: The caller stands on a row; the text is there until the next one, and as long
+        // as is said.
+        unsafe {
+            let (text, size) = (sqlite3_column_blob(question, 0), sqlite3_column_bytes(question, 0));
+            let size = usize::try_from(size).ok().filter(|_| !text.is_null())?;
+            Some(
+                String::from_utf8_lossy(std::slice::from_raw_parts(text, size)).trim_matches(['\0', '\u{feff}']).into(),
+            )
+        }
+    });
+    found?.pop()
+}
+
+/// What `read` makes of each row of the answer.
+fn rows_of<T>(store: &str, ask: &CStr, read: impl Fn(Handle) -> Option<T>) -> Option<Vec<T>> {
     const READ_ONLY: i32 = 1;
     const OK: i32 = 0;
     const ROW: i32 = 100;
     const DONE: i32 = 101;
-    let (mut file, mut question, mut numbers) = (null_mut(), null_mut(), Vec::new());
+    let (mut file, mut question, mut rows) = (null_mut(), null_mut(), Vec::new());
     debug_assert!(store.ends_with('\0'));
     // SAFETY: Both texts end with a zero, and what was opened is closed, which has to be done
     // even if opening failed.
@@ -298,21 +421,14 @@ fn asked_of(store: &str, ask: &CStr) -> Option<Vec<(u32, Shows)>> {
             last = sqlite3_step(question);
         }
         while last == ROW {
-            if let Ok(id) = u32::try_from(sqlite3_column_int64(question, 0)) {
-                let shows = match (sqlite3_column_int64(question, 1), sqlite3_column_int64(question, 2)) {
-                    (0, _) => Shows::Yes,
-                    (_, 0) => Shows::NotThis,
-                    _ => Shows::None,
-                };
-                numbers.push((id, shows));
-            }
+            rows.extend(read(question));
             last = sqlite3_step(question);
         }
         sqlite3_finalize(question);
         sqlite3_close_v2(file);
         last
     };
-    (done == DONE).then_some(numbers)
+    (done == DONE).then_some(rows)
 }
 
 #[cfg(test)]
@@ -325,6 +441,46 @@ mod tests {
         assert_eq!(of(&["Mai", " Tối nay? ", "", "Ảnh"]), ("Mai".into(), "Tối nay? Ảnh".into()));
         assert_eq!(of(&["", "Xong"]), ("Xong".into(), String::new()));
         assert_eq!(of(&[]), Default::default());
+    }
+
+    #[test]
+    fn what_comes_while_windows_asks_for_a_password_is_shown_afterwards() {
+        let (begun, fresh) = (Instant::now(), |id| Fresh { id, unshown: true, urgent: false });
+        let at = |seconds| begun + Duration::from_secs(seconds);
+        let mut waiting = Waiting(vec![(fresh(1), begun)]);
+        assert_eq!(waiting.due(false, true, at(20)), []);
+        waiting.0.push((fresh(2), at(30)));
+        assert_eq!(waiting.due(false, false, at(31)), [fresh(1), fresh(2)]);
+        assert_eq!(waiting.due(false, false, at(32)), [], "only once");
+        // A whole film is too long, and who wants quiet does not want them later either.
+        waiting.0 = vec![(fresh(3), begun), (fresh(4), at(50))];
+        assert_eq!(waiting.due(false, true, at(65)), []);
+        assert_eq!(waiting.due(false, false, at(70)), [fresh(4)]);
+        waiting.0 = vec![(fresh(5), begun)];
+        assert_eq!(waiting.due(true, true, at(1)), []);
+        assert_eq!(waiting.due(false, false, at(2)), []);
+        // An alarm waits for the end of the film, and comes to who wants quiet.
+        let alarm = Fresh { urgent: true, ..fresh(6) };
+        waiting.0 = vec![(alarm, begun), (fresh(7), at(100))];
+        assert_eq!(waiting.due(true, true, at(110)), []);
+        assert_eq!(waiting.due(true, false, at(111)), [alarm]);
+    }
+
+    #[test]
+    fn what_an_app_only_puts_there_again_is_no_news() {
+        let note = |id, text: &str, second| Note {
+            id,
+            app: "Chat".into(),
+            app_id: "Chat".into(),
+            title: "Mai".into(),
+            text: text.into(),
+            at: SystemTime::UNIX_EPOCH + Duration::from_secs(second),
+            ways: Ways::default(),
+        };
+        let gone = [note(1, "Tối nay?", 100)];
+        assert!(is_again(&note(2, "Tối nay?", 3700), &gone));
+        assert!(!is_again(&note(2, "Tối nay?", 130), &gone), "somebody says the same twice");
+        assert!(!is_again(&note(2, "Mai nhé", 3700), &gone) && !is_again(&note(2, "Tối nay?", 3700), &[]));
     }
 
     #[test]
@@ -348,8 +504,12 @@ mod tests {
         let slow = numbers(&UserNotificationListener::Current().unwrap()).unwrap();
         let fast = numbers_in(&store).expect("Windows keeps them elsewhere now");
         // One that just ran out may still be in the file.
-        assert!(slow.iter().all(|id| fast.iter().any(|(one, _)| one == id)), "{slow:?} {fast:?}");
+        assert!(slow.iter().all(|id| fast.iter().any(|one| one.id == *id)), "{slow:?} {fast:?}");
+        assert!(fast.iter().all(|one| one.at.is_some_and(|at| at <= SystemTime::now())), "the times are others now");
         assert!(asked_of(&store, ASKS[0]).is_some(), "Windows keeps what apps may show elsewhere now");
+        // Only how many: what they say is for nobody else.
+        let read = fast.iter().filter(|one| payload_of(&store, one.id).is_some_and(|text| ways_of(&text).is_ok()));
+        assert_eq!(read.count(), fast.len(), "what a click is for is written in another way now");
     }
 
     #[test]
@@ -369,9 +529,10 @@ mod tests {
                 sqlite3_close_v2(file);
             }
         };
-        let shows = || numbers_in(&store).unwrap();
+        let shows = || numbers_in(&store).unwrap().iter().map(|one| (one.id, one.shows)).collect::<Vec<_>>();
         write(
-            "create table Notification(Id, HandlerId, Type); insert into Notification values(7,1,'toast'),(8,2,'toast'),(9,1,'tile')",
+            "create table Notification(Id, HandlerId, Type, ArrivalTime);
+            insert into Notification values(7,1,'toast',1),(8,2,'toast',1),(9,1,'tile',1)",
         );
         assert_eq!(shows(), [(7, Shows::Yes), (8, Shows::Yes)], "without the settings");
         write(

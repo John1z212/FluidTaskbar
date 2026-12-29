@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.0.6"
+version = "1.0.7"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -25,3 +25,5 @@ unwrap_used = "warn"
 [profile.release]
 lto = true
 codegen-units = 1
+# Goes into dock.pdb, not into the program: tools/crash.py finds the lines of a crash there.
+debug = "line-tables-only"

@@ -37,8 +37,21 @@ pub(crate) fn part_of<T: Interface>(file: &Path, which: &GUID) -> Result<T> {
     unsafe { item(file)?.BindToHandler(None, which) }
 }
 
+/// These files as the shell hands them on, from whatever folders. Those that are gone are left
+/// out.
+pub(crate) fn bundle(files: &[PathBuf]) -> Result<IDataObject> {
+    // SAFETY: Every list is given back once Windows has read it.
+    unsafe {
+        let lists: Vec<_> = files.iter().map(|file| ILCreateFromPathW(&HSTRING::from(file.as_path()))).collect();
+        let there: Vec<_> = lists.iter().filter(|list| !list.is_null()).map(|list| list.cast_const()).collect();
+        let all = SHCreateShellItemArrayFromIDLists(&there);
+        lists.iter().for_each(|list| ILFree(Some(*list)));
+        all?.BindToHandler(None, &BHID_DataObject)
+    }
+}
+
 /// Does `work` with drag, drop and the clipboard at hand.
-fn with_ole(name: &'static str, work: impl FnOnce() -> Result<()> + Send + 'static) {
+pub(crate) fn with_ole(name: &'static str, work: impl FnOnce() -> Result<()> + Send + 'static) {
     aside(name, move || {
         // SAFETY: Balanced calls on this thread.
         unsafe {
@@ -68,14 +81,13 @@ pub fn pick_folder(title: &str, done: impl FnOnce(Option<PathBuf>) + Send + 'sta
     });
 }
 
-/// Puts a file on the clipboard: to be moved where it is pasted if it is `cut`.
-pub fn take_file(file: &Path, cut: bool) {
-    let file = file.to_path_buf();
-    with_ole("clipboard", move || put_on_clipboard(&file, cut));
+/// Puts files on the clipboard: to be moved where they are pasted if they are `cut`.
+pub fn take_files(files: Vec<PathBuf>, cut: bool) {
+    with_ole("clipboard", move || put_on_clipboard(&files, cut));
 }
 
-fn put_on_clipboard(file: &Path, cut: bool) -> Result<()> {
-    let data: IDataObject = part_of(file, &BHID_DataObject)?;
+fn put_on_clipboard(files: &[PathBuf], cut: bool) -> Result<()> {
+    let data = bundle(files)?;
     let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY | DROPEFFECT_LINK };
     // SAFETY: The memory holds the number that is written into it, and belongs to `data` once
     // that took it.

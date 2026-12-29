@@ -23,6 +23,7 @@ mod news;
 mod page;
 mod panel_window;
 mod panels;
+mod renew;
 mod samples;
 mod scene;
 mod settings;
@@ -31,13 +32,16 @@ mod sources;
 mod start;
 mod start_page;
 mod switcher;
+mod tale;
 mod text_field;
+mod update;
 mod widgets;
 
 use std::process::ExitCode;
 
 use dock_system::{
     below::{HELPER, serve},
+    diary::{self, watch_crashes},
     home::be_test_copy,
     icons, log,
 };
@@ -45,6 +49,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, HIGH_PRIORITY_CLASS, 
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    watch_crashes();
     if let Some(done) = guard::run(&args) {
         return if done { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
@@ -60,6 +65,7 @@ fn main() -> ExitCode {
         if args.test_copy {
             be_test_copy();
         }
+        diary::begin();
         host::run(args)
     });
     if let Err(e) = &done {

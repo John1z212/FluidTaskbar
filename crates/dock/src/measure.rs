@@ -107,7 +107,7 @@ impl Recorder {
 }
 
 /// Processor time this program has used so far.
-fn cpu_time() -> Duration {
+pub fn cpu_time() -> Duration {
     let mut t = [FILETIME::default(); 4];
     let [created, ended, kernel, user] = &mut t;
     // SAFETY: Valid outputs, and the handle of this process needs no closing.
@@ -117,7 +117,7 @@ fn cpu_time() -> Duration {
 }
 
 /// Private memory in MB, and open handles.
-fn size() -> (f32, u32) {
+pub fn size() -> (f32, u32) {
     let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
     let (bytes, mut handles) = (size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, 0);
     // SAFETY: The extended structure starts with the plain one and its size is given, which is

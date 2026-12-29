@@ -177,6 +177,8 @@ choices! {
         Desktops "desktops" "Hiện app của mọi màn hình ảo" "Show apps from all virtual desktops" false,
         /// Whether the dock shows the notifications in place of Windows.
         Banners "banners" "Thông báo mới hiện trên dock" "Show new notifications on the dock" true,
+        /// Whether the dock asks once a day whether there is a newer version, and tells of it.
+        Updates "updates" "Báo khi có bản mới" "Tell me about new versions" true,
         /// Whether Everything looks only where the user keeps their own files.
         Home "home" "Chỉ tìm trong thư mục của tôi" "Search only in my folders" false,
         /// Whether files are looked for with Everything, if it runs.

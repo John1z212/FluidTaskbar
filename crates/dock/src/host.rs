@@ -4,6 +4,7 @@
 use std::{
     cell::Cell,
     mem::{replace, take},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -27,7 +28,10 @@ use dock_system::{
     autostart::Autostart,
     capture::CaptureEvent,
     com::aside,
+    computer::{describe, screens},
     desktops::wallpaper,
+    diary::about,
+    drop::is_carrying,
     explorer::{Bars, FreeSpace},
     guard,
     home::{data_dir, fetch_spare, keep_spare, own_name, taskbar_backup},
@@ -56,7 +60,7 @@ use windows::{
             Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification},
             RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification},
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
-            Threading::{CreateMutexW, INFINITE},
+            Threading::{CreateMutexW, GetCurrentProcess, INFINITE, TerminateProcess},
         },
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -71,7 +75,7 @@ use windows::{
 use crate::{
     args::Args,
     banners::Banners,
-    bar::{Bar, Did},
+    bar::{Bar, Did, Frame},
     beat::Beat,
     content::{Content, START_TIME, windows_of},
     deck::Table,
@@ -84,6 +88,7 @@ use crate::{
     sources::OWN,
     sources::later,
     switcher::{AroundNow, Stage, TAP, Tray, goes_back},
+    tale::{Tale, item},
 };
 
 /// Another bar at the edge of the screen changed, or the screen itself.
@@ -109,6 +114,14 @@ const LOOK: Duration = Duration::from_millis(80);
 /// How often to see whether a window lies over the dock. The one in use tells at once when it
 /// moves, but others move as well, and hearing all of them would never let it rest.
 const COVER: Duration = Duration::from_secs(1);
+/// How often to see whether it is time to ask for a newer version, and the first time: the net
+/// may not be there at once when the computer starts.
+const UPDATE: Duration = Duration::from_secs(30 * 60);
+const UPDATE_FIRST: Duration = Duration::from_secs(20);
+const SETTLED: Duration = Duration::from_secs(4);
+/// How often the log tells what the dock costs, and the first time.
+const STATE: Duration = Duration::from_secs(3600);
+const STATE_FIRST: Duration = Duration::from_secs(60);
 /// A bar that lived this long counts as working.
 const LASTED: Duration = Duration::from_secs(10);
 /// How long a hidden dock stays in sight when it calls the user.
@@ -120,6 +133,8 @@ const HOLDS: Duration = Duration::from_millis(100);
 /// How often to see whether another bubble has gone, so that the tray can come.
 const CLEARS: Duration = Duration::from_millis(15);
 const GUARD_WAIT: Duration = Duration::from_secs(3);
+/// How long the dock may take to end.
+const ENDS: Duration = Duration::from_secs(3);
 
 type Error = Box<dyn std::error::Error>;
 
@@ -162,6 +177,7 @@ pub fn run(args: Args) -> std::result::Result<(), Error> {
             break;
         }
     }
+    end_in_time(result.is_err());
     keys::take(false);
     host.content.banners = Banners::default();
     if host.replace && !host.over {
@@ -174,6 +190,18 @@ pub fn run(args: Args) -> std::result::Result<(), Error> {
     keep_spare();
     log!("dock: ended");
     result
+}
+
+/// The threads that are waited for at the end ask other programs, and one of those may hang. The
+/// guard gives everything back that is still taken then.
+fn end_in_time(failed: bool) {
+    let late = move || {
+        std::thread::sleep(ENDS);
+        log!("dock: something held up its end");
+        // SAFETY: Concerns only this process.
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), failed.into()) };
+    };
+    let _ = std::thread::Builder::new().name("end".into()).spawn(late);
 }
 
 /// Shows the taskbar of Windows again, if it was hidden.
@@ -229,6 +257,9 @@ struct Host {
     /// Has windows end above the bar.
     space: Option<FreeSpace>,
     recorder: Option<Recorder>,
+    tale: Tale,
+    /// The screens as the log knows them.
+    screens: Arc<Mutex<Vec<String>>>,
     beat: Beat,
     dues: Dues,
     todo: Todo,
@@ -268,6 +299,11 @@ struct Host {
 
 impl Host {
     fn new(hwnd: HWND, args: Args, watch: WindowWatch) -> std::result::Result<Self, Error> {
+        log!(
+            "dock: FluidTaskbar {} starts, {}",
+            env!("CARGO_PKG_VERSION"),
+            if args == Args::default() { "as usual".into() } else { format!("{args:?}") }
+        );
         fetch_spare();
         let file = data_dir()?.join("config.json");
         match Config::complete(&file) {
@@ -286,6 +322,7 @@ impl Host {
                 }
             });
         }
+        let tale = Tale::new(&config);
         let apps = Apps::new(config.pins.clone().unwrap_or_else(windows_pins));
         let (replace, now) = (!args.keep_taskbar, Instant::now());
         let mut host = Self {
@@ -303,6 +340,8 @@ impl Host {
             held: None,
             space: replace.then(|| FreeSpace::new(hwnd, WM_SPACE)),
             recorder: args.stats.clone().map(Recorder::new),
+            tale,
+            screens: Arc::default(),
             beat: Beat::new(),
             dues: Dues::default(),
             todo: Todo { cover: true, ..Todo::default() },
@@ -338,6 +377,8 @@ impl Host {
         }
         log!("dock: started");
         aside("spare", keep_spare);
+        aside("computer", || about(&format!("computer: FluidTaskbar {} on {}", env!("CARGO_PKG_VERSION"), describe())));
+        host.look_at_screens();
         thumbnails::give_back();
         host.content.want_banners();
         if !host.content.config.options[Toggle::Banners] {
@@ -353,6 +394,10 @@ impl Host {
         host.dues.set(Due::Check, Some(now));
         host.dues.set(Due::Apps, Some(now + APPS_FIRST));
         host.dues.set(Due::Clock, Some(now));
+        // The checks need not wait.
+        let first = if host.args.as_version.is_some() { SETTLED } else { UPDATE_FIRST };
+        host.dues.set(Due::Update, Some(now + first));
+        host.dues.set(Due::State, Some(now + STATE_FIRST));
         host.dues.set(Due::End, host.args.seconds.map(|s| now + Duration::from_secs(s.into())));
         host.dues.set(Due::Second, after(1.0).filter(|_| host.recorder.is_some()));
         Ok(host)
@@ -415,6 +460,23 @@ impl Host {
             log!("dock: the settings could not be saved: {e}");
         }
         aside("spare", keep_spare);
+        self.tale.settings(&self.content.config);
+    }
+
+    /// Writes down which screens there are, if those are others than before. Asking takes a while.
+    fn look_at_screens(&self) {
+        let known = self.screens.clone();
+        aside("screens", move || {
+            let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = screens();
+            if *known != now {
+                // The first time they are told of with the computer.
+                if !known.is_empty() {
+                    log!("screens: {}", now.join("; "));
+                }
+                *known = now;
+            }
+        });
     }
 
     /// Whether the glass bends the screen behind it, and not only the wallpaper.
@@ -488,16 +550,16 @@ impl Host {
     /// Waits for news, answers it and draws. False once the dock should end.
     fn turn(&mut self) -> bool {
         let frame = self.wait();
-        if !messages() {
-            return false;
-        }
+        messages();
         let now = Instant::now();
         let mut all = std::mem::take(&mut self.news);
         news::take(&mut all);
         for news in all.drain(..) {
+            let (what, since) = (news.name(), Instant::now());
             if let Err(e) = self.hear(news, now) {
                 self.failed(&e);
             }
+            self.tale.did(what, since);
         }
         self.news = all;
         if self.content.wants.quit {
@@ -506,9 +568,12 @@ impl Host {
         if self.dues.take(Due::End, now) {
             return false;
         }
+        let since = Instant::now();
         if let Err(e) = self.ring(now).and_then(|()| self.show(frame, now)) {
             self.failed(&e);
         }
+        self.tale.did("the bar", since);
+        self.tale.panel(self.content.panels.open.as_ref());
         true
     }
 
@@ -579,6 +644,9 @@ impl Host {
                 KeySignal::Tongue => self.content.shelf.look_at_tongue(),
             },
             News::Icon(name, icon) => {
+                if icon.is_none() {
+                    log!("icons: there is none, a letter takes its place");
+                }
                 if let Some(bar) = &mut self.bar {
                     bar.take_icon(&mut self.content, name, icon)?;
                 }
@@ -623,6 +691,9 @@ impl Host {
             }
             News::Toasts(Heard::Stuck(stuck)) => self.content.banners.stuck = stuck,
             News::Notes(list, fresh) => {
+                if !fresh.is_empty() || list.is_none() {
+                    log!("notes: {:?} in the list, {} new", list.as_ref().map(Vec::len), fresh.len());
+                }
                 self.content.take_notes(list);
                 self.content.show_notes(&fresh, now);
                 self.todo.arrange = true;
@@ -637,24 +708,39 @@ impl Host {
                     bar.open_panel(&mut self.content, Panel::Failed(app))?;
                 }
             }
-            News::Locked(on) => self.locked = on,
-            News::ScreenOff(on) => self.screen_off = on,
+            News::Locked(on) => {
+                log!("dock: {}", if on { "the screen is locked" } else { "the screen is unlocked" });
+                self.locked = on;
+            }
+            News::ScreenOff(on) => {
+                log!("dock: the screen is {}", if on { "off" } else { "on" });
+                self.screen_off = on;
+            }
             News::Power => {
                 self.battery = on_battery();
+                log!("dock: {}", if self.battery { "on battery" } else { "plugged in" });
                 self.content.shelf.look();
                 self.todo.widgets = true;
             }
-            News::Time => self.dues.set(Due::Clock, Some(now)),
-            News::Layout => (self.todo.moved, self.todo.cover) = (true, true),
+            News::Time => {
+                log!("dock: the clock was set, or the computer slept");
+                self.dues.set(Due::Clock, Some(now));
+            }
+            News::Layout => {
+                (self.todo.moved, self.todo.cover) = (true, true);
+                self.look_at_screens();
+            }
             News::Wallpaper => self.todo.repainted = true,
             News::Space => self.space.iter().for_each(FreeSpace::settle),
             News::Explorer => {
-                log!("dock: Explorer started again");
+                // Others say so as well, to hear of the small icons.
+                log!("dock: Explorer started again, or its small icons were asked for");
                 self.check_taskbar();
                 self.space.iter().for_each(FreeSpace::renew);
                 self.swipe.iter().for_each(Watch::look);
             }
             News::Over => self.over = true,
+            News::End => self.content.wants.quit = true,
         }
         Ok(())
     }
@@ -698,6 +784,8 @@ impl Host {
                 self.content.begin_spread(only);
                 (true, Duration::ZERO)
             };
+            let count = self.content.panels.tray.as_ref().map_or(0, |tray| tray.switch.windows().len());
+            log!("switch: {}, {count} windows", if wait.is_zero() { "Win+Tab" } else { "Alt+Tab" });
             if there {
                 self.dues.set(Due::Tray, Some(now + wait));
                 if let Some(bar) = &self.bar {
@@ -852,6 +940,7 @@ impl Host {
     fn end_switch(&mut self, choose: bool) -> Result<()> {
         self.dues.set(Due::Tray, None);
         let Some(tray) = self.content.panels.tray.take() else { return Ok(()) };
+        log!("switch: {}", if choose { "to the chosen window" } else { "left" });
         // There may be none on this desktop.
         let (window, choose) = (tray.switch.chosen().unwrap_or(0), choose && tray.switch.chosen().is_some());
         let coming = self.flights.coming();
@@ -922,6 +1011,7 @@ impl Host {
     }
 
     fn click(&mut self, key: &ItemKey, button: Button, ask: Ask, x: f32, now: Instant) -> Result<()> {
+        log!("click: {button:?} on {}", item(key));
         self.content.panels.stop_waiting();
         if let Some(tray) = self.content.panels.tray.as_mut().filter(|tray| tray.shows_all()) {
             // The dock is there meanwhile: an app goes to its window among those that are shown.
@@ -949,6 +1039,7 @@ impl Host {
                 None
             }
             (Button::Right, ItemKey::Widget(widget)) => Some(Panel::Menu(*widget)),
+            (Button::Right, ItemKey::Update) => Some(Panel::Update),
             (Button::Right, _) => Some(Panel::Dock),
             _ => {
                 // A moment later, or it would be too early.
@@ -1033,6 +1124,7 @@ impl Host {
             // The clock may count the seconds now.
             self.dues.set(Due::Clock, Some(now));
         }
+        self.todo.arrange |= wants.arrange;
         if let Some(window) = wants.window
             && let Some(tray) = &mut self.content.panels.tray
         {
@@ -1079,7 +1171,11 @@ impl Host {
             }
             Signal::Front(id) => {
                 self.walk(None, now);
-                if replace(&mut self.outranked, front_outranks()) {
+                let outranked = front_outranks();
+                if outranked != self.outranked {
+                    log!("dock: the program in front has {} rights", if outranked { "more" } else { "no more" });
+                }
+                if replace(&mut self.outranked, outranked) {
                     keys::missed();
                 }
                 self.full_screen.front(id, fills_screen(id));
@@ -1104,6 +1200,10 @@ impl Host {
             self.dues.set(Due::Check, Some(now + CHECK));
             self.check_taskbar();
             self.todo.cover = true;
+        }
+        if self.dues.take(Due::State, now) {
+            self.dues.set(Due::State, Some(now + STATE));
+            self.tale.state();
         }
         if self.dues.take(Due::Second, now) {
             self.dues.set(Due::Second, Some(now + Duration::from_secs(1)));
@@ -1151,6 +1251,13 @@ impl Host {
             self.todo.widgets = true;
         }
         self.todo.widgets |= self.dues.take(Due::Ring, now);
+        if self.dues.take(Due::Update, now) {
+            self.dues.set(Due::Update, Some(now + UPDATE));
+            let own = (!self.args.test_copy).then(|| env!("CARGO_PKG_VERSION").to_string());
+            if let Some(mine) = self.args.as_version.clone().or(own) {
+                self.content.look_for_update(mine, now);
+            }
+        }
         // It is seen to in every turn.
         self.dues.take(Due::Banner, now);
         if self.dues.take(Due::Build, now) {
@@ -1232,9 +1339,7 @@ impl Host {
             deck.follow(&tray.switch.windows()[shown.clone()], tray.switch.at() - shown.start);
         }
         let drawn = self.stage.step(now, self.beat.period(), speed, self.content.scene.calm);
-        if let (Some(recorder), Some(drawn)) = (&mut self.recorder, drawn) {
-            recorder.frame(&drawn);
-        }
+        self.note(drawn);
         // The picture of a larger part of the screen goes first, and that takes another picture.
         let away = self.unseen() || self.rests && self.bar.as_ref().is_none_or(Bar::is_settled);
         let turned = away != replace(&mut self.away, away);
@@ -1287,16 +1392,15 @@ impl Host {
         bar.follow_pointer(content)?;
         bar.follow_hover(content, now)?;
         self.dues.set(Due::Panel, content.panels.due());
+        let mut drawn = None;
         if frame && !away && bar.wants_frame() {
-            let drawn = bar.frame(content, self.beat.period())?;
-            if let Some(recorder) = &mut self.recorder {
-                recorder.frame(&drawn);
-            }
+            drawn = Some(bar.frame(content, self.beat.period())?);
         } else if frame && !away && bar.plays() {
-            let drawn = bar.play(content, self.beat.period());
-            if let Some(recorder) = &mut self.recorder {
-                recorder.frame(&drawn);
-            }
+            drawn = Some(bar.play(content, self.beat.period()));
+        }
+        if let Some(drawn) = drawn {
+            self.recorder.iter_mut().for_each(|recorder| recorder.frame(&drawn));
+            self.tale.frame(&drawn, self.beat.period());
         }
         // After the last frame, or it would wait until something happens.
         if (away || !bar.wants_frame()) && !self.flights.any() && !self.stage.any() {
@@ -1305,8 +1409,16 @@ impl Host {
             if !away {
                 bar.tidy(content)?;
             }
+            self.tale.rests();
         }
         Ok(())
+    }
+
+    /// Counts a frame, if there was one.
+    fn note(&mut self, drawn: Option<Frame>) {
+        let Some(drawn) = drawn else { return };
+        self.recorder.iter_mut().for_each(|recorder| recorder.frame(&drawn));
+        self.tale.frame(&drawn, self.beat.period());
     }
 
     /// Has windows fly into their icons and back.
@@ -1363,9 +1475,7 @@ impl Host {
             self.flights.left(&ground, &gone, free(&gone));
         }
         let drawn = self.flights.turn(&ground, frame);
-        if let (Some(recorder), Some(drawn)) = (&mut self.recorder, drawn) {
-            recorder.frame(&drawn);
-        }
+        self.note(drawn);
         // Later it comes out of its icon again.
         self.tile = self.tile.filter(|(window, _)| self.flights.coming() == Some(*window));
         for id in take(&mut self.flights.arrived) {
@@ -1400,6 +1510,9 @@ impl Host {
         let (dodges, hides) = (config.maximized == Maximized::Dodge, config.options[Toggle::HideFull]);
         let full = self.full_screen.is_on(self.content.front, has_screen);
         // Noted also when it ends, or the keys would stay with Windows.
+        if full != self.full {
+            log!("dock: an app {} the whole screen", if full { "has" } else { "gives back" });
+        }
         let begins = !replace(&mut self.full, full) && full;
         // Away from windows every look is for this.
         if cover || looked && (!self.dodge.is_covered() || now - self.checked >= COVER) {
@@ -1449,32 +1562,29 @@ impl Host {
 }
 
 /// Where the pointer is; `Some(None)` while it is hidden, as while the user types or in games.
-/// `None` while a button is held, as while a window is dragged.
+/// `None` while a button is held, as while a window is dragged, but for files: those may be
+/// on their way to the dock.
 fn seen_pointer() -> Option<Option<(i32, i32)>> {
     let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
     // SAFETY: Plain questions; `info` carries its size.
     unsafe {
         let held = [VK_LBUTTON, VK_RBUTTON].iter().any(|key| GetAsyncKeyState(i32::from(key.0)) < 0);
         let shown = GetCursorInfo(&mut info).is_ok() && info.flags == CURSOR_SHOWING;
-        (!held).then_some(shown.then_some((info.ptScreenPos.x, info.ptScreenPos.y)))
+        (!held || is_carrying()).then_some(shown.then_some((info.ptScreenPos.x, info.ptScreenPos.y)))
     }
 }
 
-/// Handles every waiting message. False once the dock should end.
-fn messages() -> bool {
+/// Handles every waiting message.
+fn messages() {
     let mut msg = MSG::default();
     // SAFETY: `msg` is valid for every call.
     unsafe {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            if msg.message == WM_QUIT {
-                return false;
-            }
             // For what is typed in Start.
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-    true
 }
 
 fn window() -> Result<HWND> {
@@ -1539,11 +1649,8 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             give_back();
             News::Over
         }
-        WM_CLOSE => {
-            // SAFETY: Only asks this thread's message loop to end.
-            unsafe { PostQuitMessage(0) };
-            return LRESULT(0);
-        }
+        // A message to quit could be taken by a loop of Windows that runs inside a call of the dock.
+        WM_CLOSE => News::End,
         _ if msg == EXPLORER.get() && msg != 0 => News::Explorer,
         _ if msg == SHELL.get() && msg != 0 => {
             window_list::heard(wparam.0, lparam.0);

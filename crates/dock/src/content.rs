@@ -47,7 +47,7 @@ use crate::{
     dye::Dye,
     grip::LetGo,
     news::{News, tell},
-    page::{BRASS, INK, LINE, SOFT},
+    page::{BRASS, DEEP, INK, LINE, SOFT},
     panels::{Panel, Panels},
     scene::{Placed, Scene, Tone},
     settings::{Settings, Tab},
@@ -55,6 +55,7 @@ use crate::{
     sources::OWN,
     sources::later,
     start::Start,
+    update::Update,
     widgets::cover_key,
 };
 
@@ -80,6 +81,12 @@ const GAP: f32 = 1.2;
 const RADIUS: f32 = 9.0;
 /// Free space beside the clock, on both sides together.
 const CLOCK_SPACE: f32 = 22.0;
+/// What stands on that pill, its size each, and how wide the whole is.
+type Pill = ([(SpriteKey, (f32, f32)); 2], f32);
+/// How tall the pill of a newer version is, where its words begin, and what stays free beside it.
+const PILL: f32 = 28.0;
+const PILL_WORDS: f32 = 30.0;
+const PILL_SPACE: f32 = 12.0;
 /// An app that shows no window for this long after a click counts as not started.
 pub const START_TIME: Duration = Duration::from_secs(10);
 
@@ -108,6 +115,8 @@ pub struct Wants {
     pub window: Option<WindowId>,
     /// Draw a frame.
     pub frame: bool,
+    /// Something else stands on the bar now.
+    pub arrange: bool,
     /// Open the settings here, although nothing on the dock was clicked.
     pub settings: Option<Tab>,
 }
@@ -128,6 +137,8 @@ pub struct Content {
     pub scale: f32,
     pub now: Now,
     clock: Option<(SpriteKey, (f32, f32))>,
+    /// The sign and the words of the pill that tells of a newer version, and how wide it is.
+    pill: Option<Pill>,
     /// The signs of the drawer, of the widgets and of the settings.
     buttons: Option<[(SpriteKey, (f32, f32)); 3]>,
     pub loader: IconLoader,
@@ -150,6 +161,7 @@ pub struct Content {
     pub inbox: Inbox,
     pub banners: Banners,
     pub badges: Badges,
+    pub update: Update,
     pub settings: Settings,
     pub shelf: Shelf,
     pub dye: Dye,
@@ -177,6 +189,7 @@ impl Content {
             scale: 1.0,
             now: state::now(),
             clock: None,
+            pill: None,
             buttons: None,
             loader: IconLoader::new(|name, icon| tell(News::Icon(name, icon)))?,
             asked: HashSet::new(),
@@ -192,6 +205,7 @@ impl Content {
             inbox: Inbox::new()?,
             banners: Banners::default(),
             badges: Badges::default(),
+            update: Update::default(),
             settings: Settings::default(),
             shelf: Shelf::new(),
             dye: Dye::default(),
@@ -290,6 +304,7 @@ impl Content {
                 return Some(Panel::Drawer);
             }
             ItemKey::Store => return Some(Panel::Store),
+            ItemKey::Update => return Some(Panel::Update),
             ItemKey::Settings => return Some(Panel::Settings),
             ItemKey::Tray(OWN) => return Some(Panel::Settings),
             ItemKey::Tray(small) => {
@@ -635,6 +650,18 @@ impl Content {
         let tiles = TextBlock { sign: Some((Sign::Tiles, INK)), ..Default::default() };
         let [arrow, tiles, gear] = [sign('\u{E70E}', 13.0), tiles, sign('\u{E713}', 16.0)];
         self.buttons = Some([sprites.text(&arrow, scale)?, sprites.text(&tiles, scale)?, sprites.text(&gear, scale)?]);
+        // While it fades away it still says what it said.
+        let new = self.update_words();
+        if let Some(words) = &new {
+            let ink = |text: String, size, weight, symbol| TextBlock {
+                lines: vec![TextLine { text, size, weight, colour: DEEP, symbol }],
+                ..Default::default()
+            };
+            let sign = sprites.text(&ink('\u{E896}'.into(), 13.0, 400, true), scale)?;
+            let words = sprites.text(&ink(words.clone(), 13.0, 600, false), scale)?;
+            self.pill = Some(([sign, words], PILL_WORDS + (words.1.0 / scale).ceil() + 13.0));
+        }
+        let pill = new.and(self.pill).map(|(_, wide)| Part::Update(wide + PILL_SPACE));
         let widgets = self.dress_widgets(sprites);
         let options = &self.config.options;
         let apps: Vec<AppKey> = self.apps.list().iter().map(|app| app.key.clone()).collect();
@@ -667,6 +694,9 @@ impl Content {
                 // Those that always show stand before the button for the others.
                 if block == Block::Drawer {
                     parts.extend(self.shelf.small.iter().map(|(key, ..)| Part::Tray(*key)));
+                }
+                if block == Block::Clock {
+                    parts.extend(pill);
                 }
                 if block != Block::Apps || !options[Toggle::Titles] {
                     parts.extend(part(block));
@@ -860,6 +890,20 @@ impl Content {
                     put([l, t, l + w, t + h], item.alpha, Look::Text(key));
                 }
             }
+            ItemKey::Update => {
+                let Some(([sign, words], wide)) = self.pill else { return };
+                // The bar makes room for it, and it grows along.
+                let half = (wide / 2.0 * scale).min(item.room / 2.0);
+                let (l, t, tall) = ((x - half).round(), centred(PILL * scale), PILL * scale);
+                let clip = Some([l, t, x + half, t + tall]);
+                let colour = self.config.options.skin.accent.rgba();
+                let ground = Look::Block { radius: tall / 2.0, colour };
+                put([l, t, x + half, t + tall], item.alpha, ground);
+                for ((key, (w, h)), at) in [(sign, 10.0), (words, PILL_WORDS)] {
+                    let (l, t) = ((l + at * scale).round(), centred(h));
+                    quads.push(Quad { rect: [l, t, l + w, t + h], clip, alpha: item.alpha, look: Look::Text(key) });
+                }
+            }
             ItemKey::Gap(_) => {}
         }
     }
@@ -914,7 +958,7 @@ fn block_of(key: &ItemKey) -> Option<Block> {
         ItemKey::Store => Block::Store,
         ItemKey::Settings => Block::Settings,
         ItemKey::Clock => Block::Clock,
-        ItemKey::Tray(_) | ItemKey::Line(_) | ItemKey::Gap(_) => return None,
+        ItemKey::Tray(_) | ItemKey::Update | ItemKey::Line(_) | ItemKey::Gap(_) => return None,
     })
 }
 

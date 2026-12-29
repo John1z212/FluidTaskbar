@@ -12,14 +12,11 @@ choices! {
     /// In the order they stand in at first, with what they are for.
     Widget: (&'static str, &'static str) {
         Music "music" "Nhạc đang phát" "Music" ("Bìa, tên bài và nút điều khiển", "Cover, song title and controls"),
-        System "system" "Tình trạng máy" "System" ("CPU, RAM và GPU", "CPU, RAM and GPU"),
+        System "system" "Tình trạng máy" "System" ("CPU, RAM, GPU, app ngốn máy và thời gian dùng", "CPU, RAM, GPU, busy apps and screen time"),
         Weather "weather" "Thời tiết" "Weather" ("Nhiệt độ bây giờ và mấy ngày tới", "Temperature now and the next few days"),
-        Quick "quick" "Cài đặt nhanh" "Quick settings" ("Mạng, âm lượng, độ sáng và pin", "Network, volume, brightness and battery"),
+        Quick "quick" "Cài đặt nhanh" "Quick settings" ("Mạng, loa, mic, pin, đèn đêm, chụp ảnh, lấy màu", "Network, sound, mic, battery, night light, screenshot, colors"),
         Net "net" "Tốc độ mạng" "Net speed" ("Đang tải xuống và tải lên bao nhiêu", "How fast you download and upload"),
         Disks "disks" "Ổ đĩa" "Drives" ("Mỗi ổ còn trống bao nhiêu", "Free space on each drive"),
-        Sound "sound" "Âm thanh" "Sound" ("Âm lượng từng app, chọn loa hay tai nghe", "Volume of each app, choose speakers or headphones"),
-        Mic "mic" "Mic" "Mic" ("Bấm để tắt hoặc bật mic", "Click to mute or unmute the mic"),
-        Theme "theme" "Sáng / tối" "Light / dark" ("Đổi giao diện sáng và tối của Windows", "Switch Windows between light and dark"),
         Language "language" "Ngôn ngữ gõ" "Keyboard language" ("Đang gõ bằng bàn phím nào, bấm để đổi", "The keyboard you are typing with. Click to switch"),
         Bin "bin" "Thùng rác" "Recycle Bin" ("Mở hoặc dọn thùng rác", "Open or empty the Recycle Bin"),
         Desktop "desktop" "Desktop" "Desktop" ("Ẩn hoặc hiện lại mọi cửa sổ", "Hide or show all windows"),
@@ -28,19 +25,14 @@ choices! {
         Tasks "tasks" "Việc cần làm" "To-do" ("Danh sách việc, xong thì gạch", "A list of tasks to check off"),
         Notes "notes" "Ghi chú" "Notes" ("Mẩu chữ ngắn, bấm để chép", "Short notes, click one to copy it"),
         Files "files" "File tạm" "File shelf" ("Kéo file vào để đó, kéo ra khi cần", "Drop files here, drag them out when you need them"),
-        Awake "awake" "Giữ máy thức" "Keep awake" ("Máy và màn hình không tự ngủ khi đang bật", "Stops the PC and screen from sleeping while it is on"),
         Power "power" "Nguồn" "Power" ("Khóa, ngủ, tắt máy ngay hoặc hẹn giờ", "Lock, sleep or shut down, now or later"),
-        Shot "shot" "Chụp màn hình" "Screenshot" ("Mở khung chụp của Windows", "Opens the Windows snipping tool"),
         Title "title" "Tên cửa sổ" "Window title" ("Cửa sổ đang dùng, bấm để xem mọi cửa sổ", "The window in use. Click to see all windows"),
         Stopwatch "stopwatch" "Bấm giờ" "Stopwatch" ("Đếm lên, ghi từng vòng", "Counts up and keeps laps"),
         Calc "calc" "Máy tính" "Calculator" ("Gõ phép tính, có kết quả ngay", "Type a sum, see the answer at once"),
         Days "days" "Đếm ngày" "Countdown" ("Còn bao nhiêu ngày nữa tới một ngày", "How many days until a date"),
         Reminders "reminders" "Nhắc việc" "Reminders" ("Tới giờ thì kêu và hiện lên", "Rings and pops up when it is time"),
-        Busy "busy" "App ngốn máy" "Busy apps" ("App nào đang chiếm nhiều CPU và RAM", "Which apps use the most CPU and RAM"),
-        Heat "heat" "Nhiệt độ GPU" "GPU temp" ("Card đồ họa rời đang nóng bao nhiêu", "How hot the graphics card is"),
         Clips "clips" "Lịch sử chép" "Clipboard" ("Chữ vừa chép, bấm để chép lại", "Text you copied, click to copy it again"),
         Recent "recent" "File gần đây" "Recent files" ("File vừa mở, bấm để mở lại", "Files you opened lately, click to open again"),
-        Usage "usage" "Thời gian dùng" "Screen time" ("Mỗi ngày dùng app nào bao lâu", "How long you use each app every day"),
         InUse "in_use" "Camera và mic" "Camera, mic" ("App nào đang dùng camera hay mic", "Which app is using the camera or mic"),
         Devices "devices" "Thiết bị USB" "USB devices" ("Báo khi cắm hay rút USB", "Tells you when a USB device is plugged in or removed"),
         Cities "cities" "Giờ các nơi" "World clock" ("Ở thành phố khác đang là mấy giờ", "What time it is in other cities"),
@@ -49,7 +41,6 @@ choices! {
         Rates "rates" "Tỷ giá" "Exchange rates" ("Một đô la, euro, yên bằng bao nhiêu đồng", "What a dollar, euro or yen is worth in Vietnamese dong"),
         Coins "coins" "Tiền số" "Crypto" ("Giá Bitcoin, Ethereum và vài đồng khác", "Prices of Bitcoin, Ethereum and a few others"),
         Claude "claude" "Claude Code" "Claude Code" ("Hôm nay đã dùng bao nhiêu token", "How many tokens you used today"),
-        Colour "colour" "Lấy mã màu" "Color picker" ("Chọn một điểm trên màn hình, chép mã màu", "Pick a point on the screen and copy its color code"),
     }
 }
 
@@ -79,7 +70,7 @@ impl Widget {
     /// Where it is until the user says otherwise.
     fn usual(self) -> Place {
         match self {
-            _ if self.is_extra() => Place::Off,
+            _ if self.is_extra() || self.only_calls() => Place::Off,
             // It shows itself only to those who have more than one keyboard.
             Self::Language => Place::Dock,
             _ if self.is_small() => Place::Drawer,
@@ -90,6 +81,12 @@ impl Widget {
     /// Whether it is there only for those who ask for it.
     pub fn is_extra(self) -> bool {
         self as usize > Self::Files as usize
+    }
+
+    /// Whether it is nowhere to be chosen, and comes to the bar by itself when its time is up: the
+    /// calendar keeps the reminders, and the power button of Start has the timer.
+    pub fn only_calls(self) -> bool {
+        matches!(self, Self::Power | Self::Reminders)
     }
 
     /// Whether its name or what it is for has all the words that were typed.
@@ -182,6 +179,7 @@ impl Widgets {
             let place = entry.get("place").and_then(Place::read);
             from.broken.set(from.broken.get() || place.is_none());
             if list.iter().all(|(known, _)| *known != widget) {
+                let place = place.filter(|_| !widget.only_calls());
                 list.push((widget, place.unwrap_or(widget.usual())));
             }
         }
@@ -275,9 +273,9 @@ mod tests {
             r#"{"widgets":[{"name":"quick","place":"dock"},{"name":"music","place":"off"},{"name":"system","place":"dock"},{"name":"weather","place":"dock"}]}"#,
         );
         assert!(!broken);
-        assert_eq!(widgets.at(Place::Drawer).count(), 12);
+        assert_eq!(widgets.at(Place::Drawer).count(), 9);
         // But for the many that not everybody needs.
-        assert_eq!(widgets.at(Place::Off).filter(|widget| widget.is_extra()).count(), Widget::ALL.len() - 17);
+        assert_eq!(widgets.at(Place::Off).filter(|widget| widget.is_extra()).count(), Widget::ALL.len() - 14);
         assert!(Widgets::default().at(Place::Off).all(Widget::is_extra));
         assert!(widgets.at(Place::Drawer).all(Widget::is_small));
         // The order the user made stays.
@@ -285,6 +283,20 @@ mod tests {
             widgets.at(Place::Dock).collect::<Vec<_>>(),
             [Widget::Quick, Widget::System, Widget::Weather, Widget::Language]
         );
+    }
+
+    #[test]
+    fn what_became_part_of_another_one_is_left_out_of_an_older_file() {
+        let old = "sound mic theme awake power shot reminders busy heat usage colour";
+        let entries = old.split(' ').map(|name| format!(r#"{{"name":"{name}","place":"dock"}},"#));
+        let (widgets, broken) =
+            read(&format!(r#"{{"widgets":[{}{{"name":"net","place":"dock"}}]}}"#, entries.collect::<String>()));
+        assert!(!broken);
+        assert_eq!(
+            widgets.at(Place::Dock).collect::<Vec<_>>(),
+            [Widget::Music, Widget::System, Widget::Weather, Widget::Quick, Widget::Language, Widget::Net]
+        );
+        assert!(Widget::ALL.iter().filter(|w| w.only_calls()).all(|w| widgets.place(*w) == Place::Off));
     }
 
     #[test]

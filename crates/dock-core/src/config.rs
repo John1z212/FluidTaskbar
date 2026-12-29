@@ -12,19 +12,19 @@ use crate::{
     options::Options,
     speech::Speech,
     start::StartLayout,
-    widgets::{Detail, Widgets},
-    zones::Zones,
+    widgets::{Detail, Place, Widget, Widgets},
+    zones::{Block, Zones},
 };
 
 choices! {
     /// What the pointer does to the icons.
     Hover {
+        /// The icon and its neighbours grow.
+        Zoom "zoom" "Phóng to" "Grow",
         /// A drop of glass runs along under the pointer.
         Drop "drop" "Giọt kính" "Glass drop",
         /// The icon rises.
         Lift "lift" "Nhấc lên" "Lift up",
-        /// The icon and its neighbours grow.
-        Zoom "zoom" "Phóng to" "Grow",
         Off "off" "Không" "None",
     }
 }
@@ -114,6 +114,8 @@ pub struct Config {
     pub frames: BTreeMap<String, bool>,
     /// Whether Start may offer to get Everything.
     pub offers: bool,
+    /// The version of the dock the user does not want to hear of.
+    pub skipped: Option<String>,
     /// Nothing in these folders is found.
     pub hidden: Hidden,
     pub options: Options,
@@ -146,6 +148,7 @@ impl Config {
             start: from.get(&all, "start", StartLayout::read),
             frames: read_frames(from.get(&all, "banner_apps", Value::as_object)),
             offers: from.get(&all, "offer_everything", Value::as_bool).unwrap_or(true),
+            skipped: from.get(&all, "skip_version", |version| version.as_str().map(String::from)),
             hidden: Hidden::read(
                 from.list(&all, "hidden_folders", |folder| folder.as_str().map(String::from)).unwrap_or_default(),
             ),
@@ -167,7 +170,8 @@ impl Config {
     pub fn write(&self, before: &str) -> String {
         let mut all = Reader::default().all(before);
         // The last one is of a version in which others did not always see the dock.
-        ["banner_apps", "share", "offer_everything", "hidden_folders"].iter().for_each(|key| drop(all.remove(*key)));
+        let maybe = ["banner_apps", "share", "offer_everything", "skip_version", "hidden_folders"];
+        maybe.iter().for_each(|key| drop(all.remove(*key)));
         let mut put = |key: &str, value: Option<Value>| value.map(|value| all.insert(key.into(), value));
         put("pins", self.pins.as_ref().map(|pins| pins.iter().map(write_pin).collect()));
         put("hover", Some(self.hover.key().into()));
@@ -182,11 +186,44 @@ impl Config {
         let frames = (self.frames != read_frames(None)).then(|| json!(self.frames));
         put("banner_apps", frames);
         put("offer_everything", (!self.offers).then(|| false.into()));
+        put("skip_version", self.skipped.clone().map(Value::from));
         put("hidden_folders", self.hidden.write());
         self.options.write(&mut all);
         self.widgets.write(&mut all);
         self.zones.write(&mut all);
         format!("{:#}\n", Value::Object(all))
+    }
+
+    /// The settings one by one, for the log. Only what is chosen from a list: no apps, places or names.
+    pub fn plain(&self) -> BTreeMap<String, String> {
+        const PLAIN: [&str; 14] = [
+            "hover",
+            "maximized",
+            "minimised",
+            "win_key",
+            "alt_tab",
+            "win_tab",
+            "language",
+            "offer_everything",
+            "skip_version",
+            "options",
+            "look",
+            "details",
+            "zones",
+            "widgets",
+        ];
+        let mut out = BTreeMap::new();
+        for (key, value) in Reader::default().all(&self.write("{}")) {
+            match value {
+                _ if !PLAIN.contains(&&*key) => {}
+                Value::Object(all) => {
+                    out.extend(all.iter().map(|(name, one)| (format!("{key}.{name}"), one.to_string())))
+                }
+                other => _ = out.insert(key, other.to_string()),
+            }
+        }
+        out.insert("pinned".into(), self.pins.as_ref().map_or(0, Vec::len).to_string());
+        out
     }
 
     /// How everything is at first for those who read this language.
@@ -195,6 +232,9 @@ impl Config {
         if speech == Speech::English {
             config.widgets.flip(Detail::Lunar);
         }
+        // Files that are dragged onto the dock have a place to see at once.
+        config.widgets.put(Widget::Files, Place::Dock);
+        config.zones.put(&config.widgets, Block::Widget(Widget::Files), 0, 0);
         config
     }
 
@@ -228,9 +268,13 @@ impl Config {
     }
 }
 
+/// The apps the dock knows to draw their own, whatever an older file says nothing about.
 fn read_frames(all: Option<&Object>) -> BTreeMap<String, bool> {
-    let Some(all) = all else { return BTreeMap::from([("zalo.exe".into(), true)]) };
-    all.iter().map(|(app, on)| (app.clone(), on.as_bool().unwrap_or(false))).collect()
+    let mut apps = BTreeMap::from([("avpui.exe".into(), true), ("zalo.exe".into(), true)]);
+    if let Some(all) = all {
+        apps.extend(all.iter().map(|(app, on)| (app.clone(), on.as_bool().unwrap_or(false))));
+    }
+    apps
 }
 
 fn read_pin(value: &Value) -> Option<Pin> {
@@ -258,8 +302,19 @@ mod tests {
     #[test]
     fn one_bad_value_leaves_the_others() {
         let (config, broken) = Config::read(r#"{"hover":"xyz","maximized":"behind"}"#);
-        assert_eq!((config.hover, config.maximized, broken), (Hover::Drop, Maximized::Behind, true));
+        assert_eq!((config.hover, config.maximized, broken), (Hover::Zoom, Maximized::Behind, true));
         assert_eq!(Config::default().maximized, Maximized::Dodge);
+    }
+
+    #[test]
+    fn the_log_gets_the_settings_and_nothing_of_the_user() {
+        let text = r#"{"hover":"none","pins":[{"name":"Secret","open":"C:\\Secret.lnk"}],"tray":["Secret"],"tray_hidden":["Secret"],
+            "banner_apps":{"secret.exe":true},"city":{"name":"Secret","latitude":1.0,"longitude":2.0},
+            "hidden_folders":["D:\\Secret"],"some_new_key":"Secret","start":{"pins":[{"app":"secret"}]}}"#;
+        let plain = Config::read(text).0.plain();
+        assert_eq!((&*plain["pinned"], plain["alt_tab"].is_empty()), ("1", false));
+        assert!(plain.keys().any(|key| key.starts_with("options.")) && plain.contains_key("zones"));
+        assert!(!format!("{plain:?}").to_lowercase().contains("secret"), "{plain:?}");
     }
 
     #[test]
@@ -276,6 +331,14 @@ mod tests {
         assert_eq!(Config::read(&config.write("")), (config, false));
         let (damaged, broken) = Config::read(r#"{"start":7,"win_key":"dock"}"#);
         assert_eq!((damaged, broken), (Config::default(), true));
+    }
+
+    #[test]
+    fn an_app_that_is_known_only_now_joins_those_of_an_older_file() {
+        let frames = |text: &str| Config::read(text).0.frames;
+        let old = frames(r#"{"banner_apps":{"a.exe":false,"zalo.exe":true}}"#);
+        assert_eq!((old["a.exe"], old["zalo.exe"], old["avpui.exe"]), (false, true, true));
+        assert!(!frames(r#"{"banner_apps":{"avpui.exe":false}}"#)["avpui.exe"], "as the user wants it");
     }
 
     #[test]
@@ -334,6 +397,23 @@ mod tests {
     }
 
     #[test]
+    fn only_who_is_new_finds_the_file_shelf_at_the_left() {
+        let files = Block::Widget(Widget::Files);
+        for speech in [Speech::English, Speech::Vietnamese] {
+            let new = Config::fresh(speech);
+            assert_eq!(new.zones.find(&new.widgets, files), Some((0, 0)));
+            // It stays there once it is saved.
+            let (saved, broken) = Config::read(&new.write(""));
+            assert!(!broken && saved == new);
+        }
+        // Those who had the dock before keep what they have, also in a file that does not say.
+        for old in ["{}", r#"{"widgets":[{"name":"files","place":"drawer"}]}"#] {
+            let old = Config::read(old).0;
+            assert_eq!((old.widgets.place(Widget::Files), old.zones), (Place::Drawer, Zones::default()));
+        }
+    }
+
+    #[test]
     fn a_file_of_an_older_version_gets_what_is_new_and_keeps_the_rest() {
         let dir = folder("older");
         let file = dir.join("config.json");
@@ -372,6 +452,13 @@ mod tests {
         let mut config = Config::read(r#"{"alt_tab":"tray","win_tab":"roots"}"#).0;
         (config.alt_tab, config.win_tab) = (AltTab::Tray, WinTab::Roots);
         assert_eq!(read(&config.write("{}")), ("tray", "roots"));
+    }
+
+    #[test]
+    fn icons_grow_for_who_is_new_and_the_others_keep_what_they_had() {
+        assert_eq!(Config::fresh(Speech::default()).hover, Hover::Zoom);
+        // Every version wrote it, whether it was chosen or not.
+        assert_eq!(Config::read(r#"{"hover":"drop"}"#).0.hover, Hover::Drop);
     }
 
     #[test]

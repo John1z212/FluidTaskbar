@@ -22,10 +22,10 @@ use dock_system::{
     gpu::Device,
     in_use::InUse,
     links::Net,
-    meters::{Battery, Heat, Reading},
+    meters::{Battery, Heat, Machine, Reading},
     music::{Player, Track},
     plugged::Plugged,
-    power::Power,
+    power::{Mode, Power},
     recent::JumpList,
     sound::{Device as End, Voice},
     stock::Disk,
@@ -81,7 +81,6 @@ fn fill(content: &mut Content) {
     for _ in 0..3 {
         known.readings.add(half);
         known.flow.add((888e6, 888e6));
-        known.heats.add(66.0);
     }
     known.disks = vec![Disk { letter: 'C', name: "Windows".into(), free: 888 << 30, all: 999 << 30 }];
     (known.thrown, known.weight) = (888, Some(888 << 30));
@@ -118,7 +117,11 @@ fn fill(content: &mut Content) {
         hours: (0..12).map(hour).collect(),
         days: (0..7).map(day).collect(),
     });
-    known.busy.cpu = vec![Load { name: "Chrome".into(), cpu: 0.88, ram: 888 << 20 }];
+    let load =
+        |name: &str| Load { name: name.into(), exe: r"C:\a.exe".into(), app_id: None, cpu: 0.088, ram: 28 << 30 };
+    known.busy.cpu = ["Chrome", "Zalo", "Spotify", "Discord"].map(load).into();
+    known.machine = Machine { cores: 128, card: "UHD Graphics".into() };
+    (known.mode, known.warm) = (Some(Mode::Saving), Some(true));
     known.busy.ram.clone_from(&known.busy.cpu);
     known.heat = Heat::Celsius(66.0);
     known.clips.add("Text", false);
@@ -214,6 +217,7 @@ fn pages(content: &mut Content, full: bool, wide: &mut dyn FnMut(&str, f32, u16)
         (Room::Wifi, None, Some(false)),
         (Room::Bluetooth, None, None),
         (Room::Sound, None, None),
+        (Room::Colours, None, None),
     ] {
         let shelf = &mut content.shelf;
         (shelf.room, shelf.picked, shelf.wrong) = (room, picked.map(Into::into), ends.is_some());
@@ -268,7 +272,7 @@ fn pages(content: &mut Content, full: bool, wide: &mut dyn FnMut(&str, f32, u16)
         all.push((format!("settings, fonts {typed} {what}"), content.settings_page(wide)));
     }
     content.config.options.font = used;
-    for group in 0..8 {
+    for group in 0..7 {
         content.go_to(Tab::Widgets, group);
         all.push((format!("settings, widgets {group} {what}"), content.settings_page(wide)));
     }
@@ -283,6 +287,7 @@ fn pages(content: &mut Content, full: bool, wide: &mut dyn FnMut(&str, f32, u16)
     }
     let offers = [SC_RESTORE, SC_MOVE, SC_SIZE, SC_MINIMIZE, SC_MAXIMIZE, SC_CLOSE];
     all.push(("window".into(), menus::window_menu(&app, 1, &offers)));
+    all.push(("update".into(), menus::update_menu("10.10.10", true)));
     // Start, and what it says about a file.
     let hit = Hit { path: r"D:\Docs\a.exe".into(), is_folder: false, size: Some(1536) };
     let first = content.start.apps.first().map(|app| View::App(app.key.clone()));
@@ -296,6 +301,15 @@ fn pages(content: &mut Content, full: bool, wide: &mut dyn FnMut(&str, f32, u16)
     content.start.can_rest = (true, true);
     content.lay_over(Over::Powers);
     all.push((format!("start, power {what}"), content.start_page(wide)));
+    for off in [Some((1e9, false)), None] {
+        write(content, "1440");
+        content.shelf.known.off = off;
+        all.push((format!("start, power and minutes {what}"), content.start_page(wide)));
+    }
+    // On a small screen there is one column less.
+    content.panels.set_look((853.0, 700.0), 1.0, false, 1.0);
+    all.extend(content.widget_page(Widget::System, wide).map(|page| (format!("small System {what}"), page)));
+    content.panels.set_look((1920.0, 1040.0), 1.0, false, 1.0);
     content.start.lacks = true;
     for (getting, failed) in [(false, false), (true, false), (false, true)] {
         (content.start.getting, content.start.failed) = (getting, failed);

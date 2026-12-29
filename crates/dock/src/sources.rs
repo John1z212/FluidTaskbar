@@ -40,10 +40,11 @@ use dock_system::{
     links::{Link, Links, Net, Radios, watch_links},
     log,
     lyrics::{Song, watch_lyrics},
-    meters::{Heat, HeatMeter, Meters, NetSpeed, battery},
+    meters::{HeatMeter, Meters, NetSpeed, battery, machine},
     music::{Cover, Players, Track, Wish, fingerprint, watch_music},
+    night::{is_warm, set_warm},
     plugged::{PlugWatch, Plugged},
-    power::{can_rest, keep_awake},
+    power::{Mode, can_rest, keep_awake, mode, set_mode},
     programs::{Program, name_of, program},
     recent::recent_items,
     sound::{Mixer, Sound, watch_mixer},
@@ -59,6 +60,7 @@ use dock_system::{
 };
 
 use crate::{
+    board::read_quiet,
     content::Content,
     news::{News, host, tell},
     page::id,
@@ -239,8 +241,8 @@ impl Shelf {
     /// Starts what is needed now and ends what no longer is. `dyes`: a cover colours the glass.
     pub fn want(&mut self, widgets: &Widgets, seen: Seen, dyes: bool) {
         use Widget::{
-            Awake, Bin, Busy, Cities, Claude, Clips, Coins, Devices, Disks, Files, InUse, Language, Lyrics, Mic, Music,
-            Power, Quick, Rates, Recent, System, Theme, Title, Waves,
+            Bin, Cities, Claude, Clips, Coins, Devices, Disks, Files, InUse, Language, Lyrics, Music, Power, Quick,
+            Rates, Recent, System, Title, Waves,
         };
         let on = |widget| widgets.place(widget) != Place::Off;
         let needs = |widget: Widget| match widgets.place(widget) {
@@ -249,12 +251,8 @@ impl Shelf {
             _ => seen.widget == Some(widget),
         };
         // What was switched on by a widget that is gone could not be switched off again.
-        if self.known.awake && !on(Awake) {
+        if self.known.awake && !on(Quick) {
             self.stay_awake(false);
-        }
-        if !on(Power) {
-            self.known.off = None;
-            self.known.rings.retain(|widget| *widget != Power);
         }
         let shown = Widget::ALL.iter().copied().filter(|widget| needs(*widget)).collect();
         let was = std::mem::replace(&mut self.readers.shown, shown);
@@ -281,8 +279,17 @@ impl Shelf {
         if begins(Power) {
             known.sleeps = can_rest().0;
         }
-        if begins(Theme) {
+        if begins(Quick) {
             known.dark = is_dark();
+            // One thread for all: to begin one takes up to a millisecond of the first frame.
+            aside("switches", || {
+                let (warm, mode) = (is_warm(), mode());
+                later(move |content| (content.shelf.known.warm, content.shelf.known.mode) = (warm, mode));
+                read_quiet();
+            });
+        }
+        if begins(System) && known.machine == Default::default() {
+            once("machine", machine, |shelf, machine| shelf.known.machine = machine);
         }
         if begins(Language) {
             once("languages", languages, |shelf, all| shelf.known.languages = all);
@@ -355,18 +362,19 @@ impl Shelf {
         if readers.net.want(needs(Widget::Net), net) {
             known.flow = Default::default();
         }
-        if readers.heat.want(needs(Widget::Heat), |_| Some(HeatMeter::default())) {
-            (known.heat, known.heats) = Default::default();
+        let measured = seen.widget == Some(System);
+        if readers.heat.want(measured, |_| Some(HeatMeter::default())) {
+            known.heat = Default::default();
         }
         let busy = |alive| Some(watch_busy(hears(alive, |shelf, busy| shelf.known.busy = busy)));
-        if readers.busy.want(needs(Busy), busy) {
+        if readers.busy.want(measured, busy) {
             known.busy = Default::default();
         }
         let mix = |alive| Some(watch_mixer(hears(alive, |shelf, mix| shelf.known.mix = mix)));
-        if readers.mixer.want(needs(Widget::Sound) || needs(Mic) || seen.widget == Some(Quick), mix) {
+        if readers.mixer.want(seen.widget == Some(Quick), mix) {
             known.mix = Default::default();
         }
-        if begins(Widget::Sound) || begins(Mic) || opened == Some(Quick) || entered && seen.room == Room::Sound {
+        if opened == Some(Quick) || entered && seen.room == Room::Sound {
             readers.mixer.get().into_iter().for_each(|mixer| mixer.look_at_all());
         }
         // The words go with a song, and the waves tell its name.
@@ -446,7 +454,7 @@ impl Shelf {
         if readers.friends.want(seen.widget == Some(Quick), friends) {
             known.friends = None;
         }
-        readers.sound.want(quick || needs(Widget::Sound), |alive| {
+        readers.sound.want(quick, |alive| {
             let on = hears(alive, |shelf, another| {
                 if another {
                     shelf.readers.sound.get_mut().into_iter().for_each(Sound::renew);
@@ -475,7 +483,7 @@ impl Shelf {
             self.read_tray();
             self.look_for_strays();
         }
-        if begins(Quick) || begins(Widget::Sound) {
+        if begins(Quick) {
             self.look();
         }
     }
@@ -524,7 +532,7 @@ impl Shelf {
         let clocks = [(Widget::Timer, &known.timer), (Widget::Pomodoro, &known.pomodoro.clock)];
         let down = clocks.into_iter().filter(|(widget, clock)| clock.runs() && self.shows(*widget));
         let down = down.filter_map(|(_, clock)| clock.left(known.now));
-        let off = known.off.filter(|_| known.ends() && self.shows(Widget::Power));
+        let off = known.off.filter(|_| known.ends());
         let off = off.map(|(at, _)| (at - known.now).max(0.0));
         let watch = known.stopwatch.runs() && self.shows(Widget::Stopwatch);
         let up = watch.then(|| 1.0 - known.stopwatch.time(known.now).fract());
@@ -538,10 +546,10 @@ impl Shelf {
         if plays && matches!(open, Some(Widget::Music | Widget::Waves)) {
             return Some(SONG_BEAT);
         }
-        let read = [Widget::System, Widget::Net, Widget::Busy, Widget::Heat, Widget::Language, Widget::Title];
+        let read = [Widget::System, Widget::Net, Widget::Language, Widget::Title];
         let reads = read.into_iter().any(|widget| self.shows(widget));
         let looks = self.readers.seen.tray || self.readers.seen.store;
-        (reads || looks || matches!(open, Some(Widget::Quick | Widget::Sound))).then_some(BEAT)
+        (reads || looks || open == Some(Widget::Quick)).then_some(BEAT)
     }
 
     /// Reads what does not tell of itself.
@@ -571,11 +579,8 @@ impl Shelf {
         readers.busy.get().into_iter().for_each(|busy| busy.look());
         if let Some(meter) = readers.heat.get_mut() {
             known.heat = meter.read();
-            if let Heat::Celsius(celsius) = known.heat {
-                known.heats.add(celsius);
-            }
         }
-        if readers.seen.widget == Some(Widget::Sound) || readers.seen.room == Room::Sound {
+        if readers.seen.room == Room::Sound {
             readers.mixer.get().into_iter().for_each(|mixer| mixer.look_at_all());
         }
     }
@@ -602,7 +607,7 @@ impl Shelf {
         readers.links.get().into_iter().for_each(|links| links.look());
         // `want` reads those again that are not among the shown.
         readers.shown.retain(|widget| match widget {
-            Widget::Disks | Widget::Bin | Widget::Theme => false,
+            Widget::Disks | Widget::Bin => false,
             // Claude Code may be at work, and somewhere summer time may begin.
             Widget::Claude => minute % 5 != 0,
             Widget::Cities => minute % 60 != 0,
@@ -823,6 +828,42 @@ impl Shelf {
         match link {
             Link::Wifi => self.known.links.wifi = Some(on),
             Link::Bluetooth => self.known.links.bluetooth = Some(on),
+        }
+    }
+
+    /// Has every radio be silent, or turns those on again that it silenced: all if it was not this
+    /// that did it.
+    pub fn fly(&mut self, on: bool) {
+        let links = &self.known.links;
+        let radios = [(Link::Wifi, links.wifi), (Link::Bluetooth, links.bluetooth)];
+        let grounded = std::mem::replace(&mut self.grounded, radios.map(|(_, now)| on && now == Some(true)));
+        for ((link, now), was) in radios.into_iter().zip(grounded) {
+            let turns = if on { now == Some(true) } else { now.is_some() && (was || grounded == [false; 2]) };
+            if turns {
+                self.turn(link, !on);
+            }
+        }
+    }
+
+    pub fn set_mode(&mut self, to: Mode) {
+        self.known.mode = Some(to);
+        let set = move || {
+            set_mode(to);
+            mode()
+        };
+        if !cfg!(test) {
+            once("power mode", set, |shelf, mode| shelf.known.mode = mode);
+        }
+    }
+
+    pub fn set_warm(&mut self, on: bool) {
+        self.known.warm = Some(on);
+        let set = move || {
+            set_warm(on);
+            is_warm()
+        };
+        if !cfg!(test) {
+            once("night light", set, |shelf, warm| shelf.known.warm = warm);
         }
     }
 

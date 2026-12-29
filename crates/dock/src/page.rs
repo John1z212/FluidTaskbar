@@ -85,6 +85,12 @@ pub enum Face {
         colour: [f32; 4],
     },
     /// See `Look`.
+    Ring {
+        level: f32,
+        colour: [f32; 4],
+        thick: f32,
+    },
+    /// See `Look`.
     Field {
         radius: f32,
         hue: [f32; 3],
@@ -129,8 +135,8 @@ pub struct Part {
     /// Which of the page's `views` it moves with.
     pub scrolls: Option<usize>,
     pub drag: Option<Grip>,
-    /// The file that can be dragged to another program from here.
-    pub carries: Option<PathBuf>,
+    /// The files that can be dragged to another program from here.
+    pub carries: Option<Vec<PathBuf>>,
     pub slide: Option<Slide>,
     /// Whether it is in its new place at once.
     pub jumps: bool,

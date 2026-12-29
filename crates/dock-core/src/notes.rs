@@ -12,6 +12,46 @@ use crate::{
     speech::say,
 };
 
+/// What a click does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Act {
+    /// The app hears this.
+    Tell(String),
+    /// This address is opened.
+    Link(String),
+    /// Only the notification goes.
+    Away,
+    /// Nothing that the dock could do in place of Windows.
+    #[default]
+    None,
+}
+
+/// A button of a notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Action {
+    pub name: String,
+    pub act: Act,
+    /// It sends what was typed.
+    pub sends: bool,
+}
+
+/// What an app wants to happen with its notification.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ways {
+    pub whole: Act,
+    pub buttons: Vec<Action>,
+    /// Where an answer can be typed: what the app calls that, and what stands there until then.
+    pub field: Option<(String, String)>,
+    /// What stands in its other fields.
+    pub chosen: Vec<(String, String)>,
+    /// It stays until the user does something, as an alarm or a call.
+    pub urgent: bool,
+    /// It stays longer than others.
+    pub long: bool,
+    /// The number by which Windows finds whom to tell.
+    pub teller: Option<u128>,
+}
+
 /// What an app told the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
@@ -22,6 +62,7 @@ pub struct Note {
     pub title: String,
     pub text: String,
     pub at: SystemTime,
+    pub ways: Ways,
 }
 
 /// Everything in the list of Windows.
@@ -134,7 +175,15 @@ mod tests {
 
     fn note(id: u32, app: &str, second: u64) -> Note {
         let text = String::new;
-        Note { id, app: app.into(), app_id: app.into(), title: text(), text: text(), at: at(second) }
+        Note {
+            id,
+            app: app.into(),
+            app_id: app.into(),
+            title: text(),
+            text: text(),
+            at: at(second),
+            ways: Ways::default(),
+        }
     }
 
     fn ids(notes: &Notes) -> Vec<u32> {

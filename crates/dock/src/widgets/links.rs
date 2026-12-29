@@ -33,6 +33,18 @@ pub enum Room {
     Wifi,
     Bluetooth,
     Sound,
+    /// The colours that were picked from the screen.
+    Colours,
+}
+
+/// Half of the panel: a click on it switches, one on its end opens what there is to choose.
+pub struct Door<'a> {
+    pub sign: char,
+    pub name: &'static str,
+    pub says: &'a str,
+    pub on: bool,
+    pub turns: fn(&mut Content, bool),
+    pub room: Option<Room>,
 }
 
 impl Content {
@@ -82,7 +94,7 @@ const SWITCH: (f32, f32) = (38.0, 22.0);
 
 impl Sheet<'_> {
     /// The way back, a name, and a switch for all of it.
-    fn head(&mut self, name: &'static str, on: Option<bool>, turns: fn(&mut Content, bool)) {
+    pub fn head(&mut self, name: &'static str, on: Option<bool>, turns: fn(&mut Content, bool)) {
         let (t, b, middle) = (self.y - 4.0, self.y + 28.0, self.y + 12.0);
         let end = if on.is_some() { R - SWITCH.0 - 12.0 } else { R };
         self.put("back", [L - 8.0, t, end, b], Face::Area).does(|content| content.enter(Room::All));
@@ -123,23 +135,23 @@ impl Sheet<'_> {
         self.y = b + 6.0;
     }
 
-    /// Half of the panel: a click on it switches, one on its end opens what there is to choose.
-    pub fn door(&mut self, (l, r): (f32, f32), (sign, name, says): (char, &str, &str), on: bool, link: Link) {
+    pub fn door(&mut self, (l, r): (f32, f32), door: &Door) {
         const TALL: f32 = 52.0;
-        let (t, b, split) = (self.y, self.y + TALL, r - 30.0);
+        let Door { sign, name, says, on, turns, room } = *door;
+        let (t, b, split) = (self.y, self.y + TALL, if room.is_some() { r - 30.0 } else { r - 6.0 });
         let (ink, soft) = if on { (DEEP, DEEP) } else { (INK, SOFT) };
         let bed = if on { self.accent(0.92) } else { FILL };
         self.put(("tile", name), [l, t, r, b], block(13.0, bed)).does(move |content| {
-            content.shelf.turn(link, !on);
+            turns(content, !on);
             Then::Stay
         });
         self.put(("tile sign", name), [l + 10.0, t, l + 30.0, b], symbol(sign, 16.0, ink));
         self.left(("tile name", name), [l + 38.0, t + 7.0, split - 2.0, t + 27.0], name, (12.5, 600, ink));
         self.left(("tile says", name), [l + 38.0, t + 26.0, split - 2.0, t + 44.0], says, (11.5, 400, soft));
+        let Some(room) = room else { return };
         let line = if on { [0.0, 0.0, 0.0, 0.18] } else { LINE };
         self.put(("tile split", name), [split, t + 12.0, split + 1.0, b - 12.0], block(0.0, line));
-        self.put(("tile more", name), [split, t, r, b], Face::Area)
-            .does(move |content| content.enter(if link == Link::Wifi { Room::Wifi } else { Room::Bluetooth }));
+        self.put(("tile more", name), [split, t, r, b], Face::Area).does(move |content| content.enter(room));
         self.put(("tile more sign", name), [split, t, r, b], symbol(NEXT, 10.0, ink));
     }
 
@@ -293,7 +305,6 @@ impl Sheet<'_> {
         self.y = b;
     }
 
-    /// The same page as that of the widget, with a way back.
     pub fn sound_room(&mut self) {
         self.head(say("Âm thanh", "Sound"), None, |_, _| {});
         self.sound();

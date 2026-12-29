@@ -35,8 +35,8 @@ use crate::{
     bubble::{Bubble, EDGE, GAP, Key, Picture},
     content::{Content, Leave, windows_of},
     menus::{
-        WindowLook, app_menu, dock_menu, failed_menu, own_menu, small_menu, tools_menu, widget_menu, window_menu,
-        windows_page,
+        WindowLook, app_menu, dock_menu, failed_menu, own_menu, small_menu, tools_menu, update_menu, widget_menu,
+        window_menu, windows_page,
     },
     news::{News, tell},
     page::{Does, Face, INK, Page, Then, id},
@@ -93,6 +93,8 @@ pub enum Panel {
     Widget(Widget),
     /// What the right button offers on a widget.
     Menu(Widget),
+    /// What to do about a newer version of the dock.
+    Update,
     /// The small icons that are not on the bar.
     Drawer,
     /// The widgets that are not.
@@ -384,6 +386,7 @@ impl Content {
                 window_menu(app, *id, &offers(*id))
             }
             Panel::Tools => tools_menu(),
+            Panel::Update => update_menu(self.new_version()?, self.can_update()),
             Panel::Failed(key) => match self.apps.get(key) {
                 Some(app) => failed_menu(&app.name, ItemKey::App(key.clone()), app.pinned),
                 None => failed_menu(&self.start.app(key)?.name, ItemKey::Start, false),
@@ -432,10 +435,10 @@ impl Content {
                     self.panels.typed |= tray.point(|part| bubble.is_over(part));
                 }
                 let block = bubble.dragged_block();
-                if let Some(file) = bubble.take_carried() {
-                    // SAFETY: Whoever carries the file has the pointer from now on.
+                if let Some(files) = bubble.take_carried() {
+                    // SAFETY: Whoever carries the files has the pointer from now on.
                     let _ = unsafe { ReleaseCapture() };
-                    carry(file, || {});
+                    carry(files);
                 }
                 if let Some((block, at)) = block {
                     self.drag_in_order(block, at);
@@ -510,6 +513,21 @@ impl Content {
 
     /// Takes over a letter as Windows sends it.
     fn type_letter(&mut self, unit: u16) {
+        // In the menu of the power button numbers are minutes. Other letters look for something.
+        let digit = (u16::from(b'0')..=u16::from(b'9')).contains(&unit);
+        let minutes = &mut self.start.minutes;
+        let typed = minutes.text().len();
+        if self.panels.open == Some(Panel::Start)
+            && self.start.over == crate::start::Over::Powers
+            && (digit || typed > 0 && unit == 8)
+        {
+            if !digit || typed < 4 {
+                minutes.unit(unit);
+                self.panels.wake_caret();
+                self.panels.typed = true;
+            }
+            return;
+        }
         let Some(field) = self.field() else { return };
         let paste = || clipboard_text().unwrap_or_default();
         if if unit == PASTE { field.insert(&paste()) } else { field.unit(unit) } {
@@ -684,6 +702,7 @@ impl Content {
             Some(ItemKey::Start) => Some("Start".into()),
             Some(ItemKey::Widget(widget)) => Some(hint(*widget, &self.config.widgets, &self.shelf.known).into()),
             Some(ItemKey::Drawer) => Some(say("Khay hệ thống", "System tray").into()),
+            Some(ItemKey::Update) => Some(say("Có bản mới của dock", "A new version of the dock").into()),
             Some(ItemKey::Store) => Some(say("Kho tiện ích", "Widgets").into()),
             Some(ItemKey::Settings) => Some(say("Cài đặt", "Settings").into()),
             Some(ItemKey::Tray(key)) => self.shelf.known.small(*key).map(|small| {
@@ -810,6 +829,7 @@ pub fn look(
         Face::Cover { key, radius } => Look::Cover { key: *key, radius: radius * scale },
         Face::Picture(key) => Look::Icon(*key),
         Face::Vial { level, colour } => Look::Vial { level: *level, colour: *colour },
+        Face::Ring { level, colour, thick } => Look::Ring { level: *level, colour: *colour, thick: thick * scale },
         Face::Field { radius, hue } => Look::Field { radius: radius * scale, hue: *hue },
         Face::Hues { radius } => Look::Hues { radius: radius * scale },
         Face::Text(text) => {
@@ -851,7 +871,9 @@ pub mod tests {
     use dock_system::{
         everything::{Alone, Got, Hit},
         gpu::{Device, Pixels},
+        links::Link,
         music::Cover,
+        power::Mode,
         recent::Task,
         tray::Said,
     };
@@ -1217,6 +1239,34 @@ pub mod tests {
     }
 
     #[test]
+    fn the_files_at_hand_can_be_taken_one_by_one_or_all_at_once() {
+        let (mut content, _) = content();
+        let mut wide = |text: &str, size: f32, _: u16| text.chars().count() as f32 * size / 2.0;
+        let mut carried = |content: &Content| {
+            let page = content.widget_page(Widget::Files, &mut wide).unwrap();
+            let texts =
+                |files: Vec<std::path::PathBuf>| files.iter().map(|file| file.to_str().unwrap().into()).collect();
+            page.parts.iter().filter_map(|part| part.carries.clone()).map(texts).collect::<Vec<Vec<String>>>()
+        };
+        assert!(carried(&content).is_empty() && content.files_at_hand().is_empty());
+        content.add_files(vec!["D:\\a".into()]);
+        assert_eq!(carried(&content), [["D:\\a"]], "one needs no row for all");
+        content.add_files(["D:\\gone", "D:\\b"].map(Into::into).to_vec());
+        content.shelf.known.missing = vec!["D:\\gone".into()];
+        let rows = carried(&content);
+        assert_eq!(
+            (rows.len(), &rows[3]),
+            (4, &vec!["D:\\a".to_string(), "D:\\b".into()]),
+            "without the one that is gone"
+        );
+        // Left on the dock again, they stand as they did.
+        content.shelf.known.missing.clear();
+        let before = content.shelf.known.things.files.clone();
+        content.add_files(content.files_at_hand());
+        assert_eq!(content.shelf.known.things.files, before);
+    }
+
+    #[test]
     fn the_page_of_claude_says_when_the_tokens_come_back() {
         let (mut content, _) = content();
         let known = &mut content.shelf.known;
@@ -1334,7 +1384,7 @@ pub mod tests {
         assert_eq!(button.click.clone().unwrap()(&mut content), Then::Stay);
         let open = page(&content);
         let acts: Vec<_> = open.parts.iter().filter(|part| part.acts()).collect();
-        assert_eq!((acts.len(), acts.iter().filter(|part| part.quiet).count()), (7, 1));
+        assert_eq!((acts.len(), acts.iter().filter(|part| part.quiet).count()), (11, 1));
         // To shut down one goes hardly any way from the button, and Enter by mistake only locks.
         let down = acts.iter().find(|part| part.id == id(("power", '\u{E7E8}'))).unwrap();
         assert!(button.rect[1] - down.rect[3] < 20.0 && down.rect[0] < button.rect[0] && down.rect[2] > button.rect[0]);
@@ -1374,6 +1424,116 @@ pub mod tests {
         content.lay_over(Over::Powers);
         write(&mut content, "a");
         assert!(content.start.over == Over::Nothing);
+    }
+
+    #[test]
+    fn the_menu_of_the_power_button_turns_the_computer_off_later() {
+        let (mut content, _) = content();
+        assert!(content.open_powers() == Then::Stay && content.is_start_open());
+        let chips = |content: &Content| {
+            let page = content.start_page(&mut |text, _, _| text.len() as f32);
+            let bed = |part: &Part| matches!(part.face, Face::Block { radius: 10.0, .. });
+            page.parts.into_iter().filter(|part| part.click.is_some() && bed(part)).collect::<Vec<_>>()
+        };
+        let press = |content: &mut Content, n: usize| chips(content)[n].click.clone().unwrap()(content);
+        let left = |content: &Content| content.shelf.known.off.map(|(at, _)| at - content.shelf.known.now);
+        assert_eq!((chips(&content).len(), left(&content)), (4, None));
+        assert!(press(&mut content, 1) == Then::Stay);
+        assert!(left(&content).is_some_and(|left| (left - 3600.0).abs() < 5.0));
+        assert_eq!(chips(&content).len(), 2);
+        press(&mut content, 0);
+        assert!(left(&content).is_some_and(|left| (left - 5400.0).abs() < 5.0));
+        press(&mut content, 1);
+        assert_eq!(left(&content), None);
+        // Any number of minutes can be typed there, and counts from now.
+        press(&mut content, 0);
+        let enter = |content: &mut Content| {
+            let does = content.press_key(VK_RETURN, false, false).expect("Enter does something");
+            assert!(does(content) == Then::Stay);
+        };
+        let sets = |content: &Content| {
+            let page = content.start_page(&mut |text, _, _| text.len() as f32);
+            page.parts.iter().any(|part| part.id == id("minutes set") && part.click.is_some())
+        };
+        write(&mut content, "45");
+        assert!(sets(&content) && content.start.over == Over::Powers && content.start.field.text().is_empty());
+        enter(&mut content);
+        assert!(left(&content).is_some_and(|left| (left - 2700.0).abs() < 5.0));
+        assert!(!sets(&content) && content.start.minutes.text().is_empty());
+        // Neither nothing nor more than a day, and Enter does not go on to what is chosen.
+        for typed in ["0", "1441", "99999"] {
+            write(&mut content, typed);
+            assert!(!sets(&content), "{typed}");
+            enter(&mut content);
+            write(&mut content, "\u{8}\u{8}\u{8}\u{8}");
+        }
+        assert!(content.start.minutes.text().is_empty() && content.start.over == Over::Powers);
+        assert!(left(&content).is_some_and(|left| (left - 2700.0).abs() < 5.0));
+        write(&mut content, "1440");
+        enter(&mut content);
+        assert!(left(&content).is_some_and(|left| (left - 86400.0).abs() < 5.0));
+        write(&mut content, "a");
+        assert!(content.start.over == Over::Nothing && content.start.field.text() == "a");
+        assert!(content.start.minutes.text().is_empty());
+    }
+
+    #[test]
+    fn how_busy_the_computer_is_fits_on_a_small_screen() {
+        let (mut content, _) = content();
+        for (wide, page) in [(1920.0, 960.0), (984.0, 960.0), (983.0, 640.0), (853.0, 640.0)] {
+            content.panels.set_look((wide, 1000.0), 1.0, false, 1.0);
+            let shown = content.widget_page(Widget::System, &mut |text, _, _| text.len() as f32).unwrap();
+            assert_eq!(shown.size.0, page, "{wide}");
+        }
+    }
+
+    #[test]
+    fn the_panel_of_the_dock_has_what_were_widgets_of_their_own() {
+        let (mut content, _) = content();
+        content.open_widget(Widget::Quick);
+        let has = |content: &Content, name: PartId| {
+            let page = content.widget_page(Widget::Quick, &mut |text, _, _| text.len() as f32).unwrap();
+            page.parts.iter().any(|part| part.id == name)
+        };
+        // Without a radio there is nothing to silence, and what Windows does not have is left out.
+        assert!(
+            !has(&content, id(("widget page", ("tile", "Máy bay"))))
+                && !has(&content, id(("widget page", ("switch", '\u{F08C}'))))
+        );
+        let known = &mut content.shelf.known;
+        (known.links.wifi, known.links.bluetooth) = (Some(true), Some(false));
+        (known.warm, known.mode) = (Some(false), Some(Mode::Balanced));
+        let radios = |content: &Content| (content.shelf.known.links.wifi, content.shelf.known.links.bluetooth);
+        let fly = id(("widget page", ("tile", "Máy bay")));
+        click(&mut content, fly).unwrap();
+        assert_eq!((radios(&content), content.shelf.known.flies()), ((Some(false), Some(false)), Some(true)));
+        click(&mut content, fly).unwrap();
+        assert_eq!(radios(&content), (Some(true), Some(false)), "only what it had turned off comes back");
+        content.shelf.turn(Link::Wifi, false);
+        click(&mut content, fly).unwrap();
+        assert_eq!(radios(&content), (Some(true), Some(true)), "others had turned them off");
+        let known = |content: &Content| (content.shelf.known.mode, content.shelf.known.warm, content.shelf.known.awake);
+        for sign in ['\u{EC4A}', '\u{F08C}', '\u{EC32}'] {
+            click(&mut content, id(("widget page", ("switch", sign)))).unwrap();
+        }
+        assert_eq!(known(&content), (Some(Mode::Fast), Some(true), true));
+        for sign in ['\u{EC4A}', '\u{F08C}', '\u{EC32}'] {
+            click(&mut content, id(("widget page", ("switch", sign)))).unwrap();
+        }
+        assert_eq!(known(&content), (Some(Mode::Saving), Some(false), false));
+        // The arrow of the sound leads to all of it, and there is a way back.
+        click(&mut content, id(("widget page", ("tile more", "Âm thanh")))).unwrap();
+        assert!(content.shelf.room == Room::Sound);
+        // A right click on the colours shows those that were picked.
+        content.shelf.room = Room::All;
+        let page = content.widget_page(Widget::Quick, &mut |text, _, _| text.len() as f32).unwrap();
+        let pick = page.parts.into_iter().find(|part| part.id == id(("widget page", ("switch", '\u{EF3C}')))).unwrap();
+        pick.right.unwrap()(&mut content);
+        assert!(content.shelf.room == Room::Colours);
+        // From the foot to the menu of the power button.
+        content.shelf.room = Room::All;
+        click(&mut content, id(("widget page", ("foot", '\u{E7E8}')))).unwrap();
+        assert!(content.is_start_open() && content.start.over == Over::Powers);
     }
 
     #[test]

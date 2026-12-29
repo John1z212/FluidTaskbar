@@ -16,7 +16,7 @@ use windows::{
             WindowsProgramming::GetUserNameW,
         },
     },
-    core::{Error, Owned, PWSTR, Result},
+    core::{Error, GUID, Owned, PWSTR, Result},
 };
 
 use crate::{home::is_test_copy, log};
@@ -70,6 +70,50 @@ pub fn keep_awake(on: bool) {
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | how) };
 }
 
+/// What the computer cares for most: how long the battery lasts, how fast it is, or both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Saving,
+    Balanced,
+    Fast,
+}
+
+impl Mode {
+    const ALL: [(Self, GUID); 3] = [
+        (Self::Saving, GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a)),
+        (Self::Balanced, GUID::zeroed()),
+        (Self::Fast, GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238)),
+    ];
+
+    /// The one that follows, round and round.
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()].0
+    }
+}
+
+// Not documented, though the settings of Windows have used them since Windows 10.
+#[link(name = "powrprof", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn PowerGetEffectiveOverlayScheme(scheme: *mut GUID) -> u32;
+    fn PowerSetActiveOverlayScheme(scheme: *const GUID) -> u32;
+}
+
+/// `None` if the computer is in none of them.
+pub fn mode() -> Option<Mode> {
+    let mut now = GUID::zeroed();
+    // SAFETY: A valid output.
+    let known = unsafe { PowerGetEffectiveOverlayScheme(&mut now) } == 0;
+    Mode::ALL.into_iter().find(|(_, scheme)| known && *scheme == now).map(|(mode, _)| mode)
+}
+
+pub fn set_mode(mode: Mode) {
+    // SAFETY: The number outlives the call.
+    let failed = unsafe { PowerSetActiveOverlayScheme(&Mode::ALL[mode as usize].1) };
+    if failed != 0 {
+        log!("power: the mode could not be changed: {failed}");
+    }
+}
+
 /// Every user may turn the computer off, but a program has to say that it wants to.
 fn allow_shutdown() -> Result<()> {
     let (mut token, mut id) = (HANDLE::default(), LUID::default());
@@ -99,9 +143,22 @@ pub fn user_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_modes_go_round_and_windows_takes_the_one_it_has() {
+        let all = [Mode::Saving, Mode::Balanced, Mode::Fast];
+        assert_eq!(all.map(Mode::next), [Mode::Balanced, Mode::Fast, Mode::Saving]);
+        assert!(all.iter().enumerate().all(|(n, mode)| Mode::ALL[n].0 == *mode));
+        if let Some(now) = mode() {
+            set_mode(now);
+            assert_eq!(mode(), Some(now));
+        }
+    }
+
     #[test]
     fn the_user_has_a_name() {
-        let name = super::user_name();
+        let name = user_name();
         assert!(!name.is_empty() && !name.contains('\0'));
     }
 }

@@ -4,7 +4,17 @@
 
 <p align="center"><a href="https://github.com/John1z212/FluidTaskbar/releases/latest/download/FluidTaskbar.exe"><img src="docs/images/download.svg" height="44" alt="Download for Windows 11"></a></p>
 
-<p align="center"><img src="docs/images/dock.webp" alt="A drop of glass follows the pointer along the dock"></p>
+## Three ways to answer your pointer
+
+<p align="center"><img src="docs/images/hover.webp" alt="The same row of icons three times: icons that grow, a drop of glass that follows, an icon that lifts up"></p>
+
+| | |
+|---|---|
+| **Grow** | Icons swell like a wave under the pointer. This is how the dock begins. |
+| **Glass drop** | A drop of glass runs along and melts into the bar. |
+| **Lift up** | The icon you point at rises a little. The calmest of the three. |
+
+Choose yours under **Settings, Motion**, or turn it off with **None**.
 
 ## The glass is real
 
@@ -22,9 +32,11 @@ Press <kbd>Win</kbd> and type. Apps, 78 pages of Windows settings and your files
 
 Rest on an app to see its windows. Right-click it for recent files. Each browser profile has an icon of its own, and <kbd>Win</kbd> + <kbd>1</kbd> … <kbd>0</kbd> goes straight to an app.
 
-Type what you must not forget, and the dock rings when it is time.
+The power button can wait, too: turn the computer off in 30 minutes, in an hour, or in as many minutes as you type.
 
-<p align="center"><img src="docs/images/card-clock.webp" alt="Reminders for a dentist and a team lunch" width="520"></p>
+Click the clock and type what you must not forget. The dock rings when it is time.
+
+<p align="center"><img src="docs/images/calendar.webp" alt="The calendar of the dock with reminders for a dentist and a team lunch" width="820"></p>
 
 <p align="center"><img src="docs/images/evening.webp" alt="Evening: the same dock takes the colors of the dusk"></p>
 
@@ -42,18 +54,30 @@ When nothing moves, the dock draws nothing.
 
 | | Measured |
 |---|---|
-| CPU at rest | about 0.03 % |
+| CPU at rest | about 0.05 % |
 | Time from frame to frame (95th percentile) | 7.0 ms on a 165 Hz screen |
 | Graphics card per frame (95th percentile) | 0.9 ms |
 | Memory of the main process, glass from the wallpaper | about 80 MB |
-| Memory of the main process, live glass | 85 to 145 MB, up to 160 MB with Start open |
+| Memory of the main process, live glass | 85 to 145 MB, up to 160 MB with Start or a panel open |
 | Memory of the main process, twelve full-screen windows in Alt+Tab or Win+Tab | 150 to 235 MB for that moment |
 | Memory of the helper that looks at the screen | about 80 MB |
-| Size of the program | 4.7 MB |
+| Size of the program | 5.9 MB |
 
 <sub>Core Ultra 7 255H with Intel Arc 140T, 3200 × 2000 at 175 %. The two frame times are from the settings page while it moves. A smaller screen needs less memory.</sub>
 
-## Alt+Tab and Win+Tab, in 27 ways
+## Two panels instead of a drawer full of switches
+
+<p align="center"><img src="docs/images/panels.webp" alt="Quick settings and the System panel" width="820"></p>
+
+**Quick settings** opens from Wi-Fi, sound and battery: Wi-Fi, Bluetooth, sound and airplane mode in large tiles; power mode, do not disturb, night light, dark mode, keep awake, mic, screenshot and color picker below. Networks, devices and the volume of each app are one click further.
+
+**System** opens from the CPU, RAM and GPU tubes: the last minute of each, the apps that take the most, and how long you have used each app today and this week. That record stays on your computer.
+
+## Notifications you can answer
+
+New messages rise out of the dock, with the buttons and the reply box of the app. Alarms and calls stay until you answer them, and what arrives while Windows is busy comes a moment later instead of getting lost.
+
+## Alt+Tab and Win+Tab, in 30 ways
 
 <p align="center"><img src="docs/images/alt-tab.webp" alt="Six of the styles for Alt+Tab: from the dock, fan, cover flow, Ferris wheel, clock face, black hole"></p>
 
@@ -67,7 +91,7 @@ Your windows fan out, turn on a ring, float as drops, ride a Ferris wheel or swi
 
 <p align="center"><img src="docs/images/win-tab.webp" alt="Six of the styles for Win+Tab: from its icon, leaning table, water, sky lanterns, planets, fisheye"></p>
 
-## 39 widgets, only the ones you want
+## 28 widgets, only the ones you want
 
 Put them on the dock, keep them in the drawer, or switch them off.
 
@@ -76,12 +100,14 @@ Put them on the dock, keep them in the drawer, or switch them off.
 | | |
 |---|---|
 | **Now playing** | Music with cover and controls, lyrics line by line, music waves |
-| **Your PC** | CPU, RAM and GPU, busy apps, GPU temperature, drives, net speed, USB devices, camera and mic in use, screen time |
-| **Quick switches** | Quick settings, sound, mic, light and dark, keyboard language, keep awake, power, desktop, screenshot, Recycle Bin |
-| **Time** | Timer, Pomodoro, stopwatch, reminders, countdown to a date, world clock |
-| **At hand** | To-do, notes, clipboard, file shelf, recent files, calculator, color picker, window title |
+| **Your PC** | System, drives, net speed, devices just plugged in, camera and mic in use |
+| **Quick switches** | Quick settings, keyboard language, desktop, Recycle Bin |
+| **Time** | Timer, Pomodoro, stopwatch, countdown to a date, world clock |
+| **At hand** | To-do, notes, clipboard, file shelf, recent files, calculator, window title |
 | **From the web** | Weather, exchange rates, crypto |
 | **For developers** | Tokens your coding assistant used today |
+
+**The file shelf** waits at the left of the dock. Drag files onto it, open the place they should go to, then lift the shelf off the dock and all of them come along. You can also take them one by one, or click to copy them all. If the dock hides, drag the files to the bottom edge and it comes out. The files themselves stay where they are.
 
 ## Everything has a setting
 
@@ -92,11 +118,11 @@ Put them on the dock, keep them in the drawer, or switch them off.
 
 | Page | What you can change |
 |---|---|
-| Look | Five glass looks or one of your own; blur, darkness, bending, bright edge, shadow, corners; glass and accent color; color on the whole dock, or from the cover that is playing |
+| Look | Five glass looks or one of your own; blur, darkness, bending, bright edge, shadow, corners; color of glass, accent and text; color on the whole dock, or from the cover that is playing |
 | Dock | Size, gap at the bottom, full width; whether it hides, keeps its space, or lies above your windows |
 | Icons and text | Icon size and spacing, any font of the computer, marks of open apps, names, badges, previews |
-| Widgets | Each of the 39 on the dock, in the drawer, or off; drag to sort them into left, middle and right |
-| Motion | Four hover effects, four minimize effects, speed, bounce, less motion |
+| Widgets | Each of the 28 on the dock, in the drawer, or off; drag to sort them into left, middle and right |
+| Motion | Three hover effects or none, four minimize effects, speed, bounce, less motion |
 | Alt+Tab, Win+Tab | One of 15 styles for each, or those of Windows; how fast they move |
 | System | Start with Windows, language (English or Vietnamese), what the Windows key opens, search with Everything, folders that must not be found |
 
@@ -136,11 +162,13 @@ Put them on the dock, keep them in the drawer, or switch them off.
 - If it fails three times in ten minutes, the watcher stops trying and leaves you the Windows taskbar.
 - <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> brings the taskbar back at any time.
 - No system file is changed, and nothing is injected into Explorer.
+- When there is a newer version, a bright button shows beside the clock. Click it and choose **Update now**: the dock downloads the new version, checks it against the SHA-256 that GitHub publishes, and starts again as that one. Your settings stay. If the new version does not start, the one before comes back. You can also skip a version, or hide the button until the dock starts again. Versions up to 1.0.6 have no such button: replace the file by hand once.
+- To report a fault, [open an issue](https://github.com/John1z212/FluidTaskbar/issues) and attach `FluidTaskbar.log`, which lies beside the program. Say what you did and at what time.
 - While it runs, the dock has the touchpad press <kbd>Win</kbd> + <kbd>Tab</kbd> when you swipe up, so the settings of Windows show "Custom" there. Your own choice comes back when the dock ends, even if it crashes.
 
 ## Privacy
 
-The dock has no account and sends no statistics. It asks the internet only for what a widget shows:
+The dock has no account and sends no statistics. It asks the internet only for what a widget shows, and once a day whether there is a newer version:
 
 | Widget | Asks | Sends |
 |---|---|---|
@@ -149,10 +177,13 @@ The dock has no account and sends no statistics. It asks the internet only for w
 | Music | music.163.com, itunes.apple.com | Title and artist, only if a player gives no cover |
 | Exchange rates | open.er-api.com | Nothing |
 | Crypto | api.coingecko.com | Nothing |
+| New versions | api.github.com | Nothing. Turn it off under **Settings, System** |
 
 Two more things go online only when you click them: a web search opens Google in your browser, and "Get Everything" downloads that program with winget.
 
-Settings, notes and reminders stay in the folder `data` beside the program, so do not share that folder. The log in there has no window titles, notifications or typed text. A spare copy of the settings, notes and reminders is kept in `%APPDATA%\FluidTaskbar`; the dock takes them from there if `data` is gone. To remove everything, delete both folders.
+Settings, notes and reminders stay in the folder `data` beside the program, so do not share that folder. A spare copy of the settings, notes and reminders is kept in `%APPDATA%\FluidTaskbar`; the dock takes them from there if `data` is gone. To remove everything, delete both folders.
+
+`FluidTaskbar.log` beside the program tells what the dock did and what failed. It holds your version of Windows, the make of the computer, graphics card and screens, which of some well-known desktop programs run, the settings of the dock, and how it kept up. It has no window titles, notifications, typed text, file names, songs, networks or names of your apps. The dock never sends it anywhere.
 
 ## Good to know
 
@@ -160,7 +191,7 @@ Settings, notes and reminders stay in the folder `data` beside the program, so d
 - It needs Windows 11. Windows 10 is not supported.
 - Pairing a new Bluetooth device still happens in Windows Settings; the dock connects those that are paired.
 - Exchange rates are given in Vietnamese dong.
-- If you also use GlassTopBar, both show every notification. Turn off the one you do not want: notifications in GlassTopBar, or "Show new notifications on the dock" under Settings, System. While those of GlassTopBar are on, the banners on the dock have no reply buttons, because it turns the banners of Windows off.
+- If you also use GlassTopBar, both show every notification. Turn off the one you do not want: notifications in GlassTopBar, or "Show new notifications on the dock" under Settings, System. Buttons and replies work on the dock either way.
 
 <details>
 <summary><b>Does it replace Explorer or change Windows?</b></summary>

@@ -274,7 +274,7 @@ fn adapters(monitor: HMONITOR) -> Result<Vec<IDXGIAdapter>> {
 pub struct Backdrop {
     pub tex: ID3D11Texture2D,
     pub srv: ID3D11ShaderResourceView,
-    /// Where it lies on the screen.
+    /// Where it lies on the screen, however large the picture of it is.
     pub rect: Rect,
 }
 

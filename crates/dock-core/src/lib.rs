@@ -31,6 +31,7 @@ pub mod notes;
 pub mod options;
 pub mod pace;
 pub mod rates;
+pub mod release;
 pub mod retry;
 pub mod row;
 pub mod sample;

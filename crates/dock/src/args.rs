@@ -14,6 +14,8 @@ pub struct Args {
     pub test_windows: Option<u32>,
     /// Run beside the dock in use: other names, other settings, and no taskbar.
     pub test_copy: bool,
+    /// Look for a newer version than this one. A copy for tests does not look otherwise.
+    pub as_version: Option<String>,
     /// Use this hover effect whatever the settings say.
     pub hover: Option<Hover>,
     /// End by itself after this many seconds.
@@ -39,6 +41,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--test-windows" => out.test_windows = Some(value().and_then(number)?),
             "--seconds" => out.seconds = Some(value().and_then(number)?),
             "--stats" => out.stats = Some(value()?.into()),
+            "--as-version" => out.as_version = Some(value()?),
             "--hover" => out.hover = Some(value().and_then(|name| Hover::named(&name).ok_or(wrong(&name)))?),
             "--glass" => {
                 out.wallpaper = match value()?.as_str() {
@@ -65,12 +68,13 @@ mod tests {
     fn every_option_does_what_it_says() {
         assert_eq!(read(""), Ok(Args::default()));
         let line = "--glass wallpaper --keep-taskbar --test-windows 12 --hover zoom --seconds 9 --demo \
-                    --stats a.json --no-restart";
+                    --stats a.json --as-version 1.0.5 --no-restart";
         let all = Args {
             wallpaper: true,
             keep_taskbar: true,
             test_windows: Some(12),
             test_copy: false,
+            as_version: Some("1.0.5".into()),
             hover: Some(Hover::Zoom),
             seconds: Some(9),
             demo: true,

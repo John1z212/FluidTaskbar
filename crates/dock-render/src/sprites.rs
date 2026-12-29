@@ -49,6 +49,12 @@ pub enum Look {
         level: f32,
         colour: [f32; 4],
     },
+    /// A ring `thick` as this that fills from the top around to the right: 0 is empty, 1 is full.
+    Ring {
+        level: f32,
+        colour: [f32; 4],
+        thick: f32,
+    },
     /// A sheet of glass that glows at its edge in the colours of this icon, `strong` from 0 to 1.
     /// `under`: how far from it the sheet lies that covers it, and how much stays clear around
     /// that one.
@@ -410,6 +416,7 @@ impl Sprites {
                 Look::Text(key) => (2.0, 0.0, 0.0, [0.0; 4], Some(key)),
                 Look::Cover { key, radius } => (3.0, radius, 0.0, [0.0; 4], Some(key)),
                 Look::Vial { level, colour } => (4.0, 0.0, level, colour, None),
+                Look::Ring { level, colour, thick } => (9.0, thick, level, colour, None),
                 Look::Drop { radius, colour } => (8.0, radius, 0.0, colour, None),
                 Look::Field { radius, hue: [r, g, b] } => (5.0, radius, 0.0, [r, g, b, 1.0], None),
                 Look::Hues { radius } => (6.0, radius, 0.0, [0.0; 4], None),

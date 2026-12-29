@@ -61,12 +61,17 @@ impl<'a> Sheet<'a> {
     /// What `draw` puts stands beside all there is from `top` down: some things are easier to look
     /// over side by side than one below the other.
     pub fn beside(&mut self, top: f32, draw: impl FnOnce(&mut Self)) {
-        let (foot, first) = (self.y, self.page.parts.len());
+        self.column(1, top, draw);
+        self.put("beside", [WIDE, top, WIDE + 1.0, self.y], block(0.0, LINE));
+    }
+
+    /// What `draw` puts stands `n` pages to the right, from `top` down.
+    pub fn column(&mut self, n: usize, top: f32, draw: impl FnOnce(&mut Self)) {
+        let (foot, first, by) = (self.y, self.page.parts.len(), n as f32 * WIDE);
         self.y = top;
         draw(self);
-        self.page.shift(first, WIDE);
-        (self.y, self.wide) = (self.y.max(foot), 2.0 * WIDE);
-        self.put("beside", [WIDE, top, WIDE + 1.0, self.y], block(0.0, LINE));
+        self.page.shift(first, by);
+        (self.y, self.wide) = (self.y.max(foot), self.wide.max(by + WIDE));
     }
 
     pub fn accent(&self, alpha: f32) -> [f32; 4] {
@@ -254,42 +259,42 @@ impl<'a> Sheet<'a> {
 
     /// A slider with a sign before it and its value behind it. `along`: where it looks to be.
     pub fn level<S: Fn(&mut Content, f32, bool) + 'static>(&mut self, knob: Knob<S>, sign: char, along: f32) {
-        self.level_to(R, knob, sign, along);
-    }
-
-    /// The same, which ends at `r`.
-    pub fn level_to<S: Fn(&mut Content, f32, bool) + 'static>(
-        &mut self,
-        r: f32,
-        knob: Knob<S>,
-        sign: char,
-        along: f32,
-    ) {
         let (t, b, key, accent) = (self.y, self.y + ROW, knob.key, self.accent(1.0));
         let shown = self.held(key, along);
         self.put((key, "sign"), [L, t, L + 20.0, b], symbol(sign, 15.0, INK));
-        self.track(knob, shown, (L + 40.0, r - 52.0), (t + b) / 2.0, accent, true);
-        self.right((key, "value"), [r - 44.0, t, r, b], percent(shown), (13.0, 600, INK));
+        self.track(knob, shown, (L + 40.0, R - 52.0), (t + b) / 2.0, accent, true);
+        self.right((key, "value"), [R - 44.0, t, R, b], percent(shown), (13.0, 600, INK));
         self.y = b;
     }
 
     /// Columns for the last minute, from the oldest to the latest. `count`: how many readings
     /// there have been.
     pub fn graph(&mut self, key: impl Hash + Copy, past: impl DoubleEndedIterator<Item = f32>, count: u64, hot: f32) {
-        const TALL: f32 = 46.0;
-        let step = (R - L) / PAST as f32;
-        let foot = self.y + TALL;
+        let foot = self.y + 46.0;
         self.put((key, "foot"), [L, foot + 1.0, R, foot + 2.0], block(0.0, LINE));
+        self.bars(key, [L, self.y, R, foot], past, count, hot);
+        self.y = foot + 12.0;
+    }
+
+    /// The columns of a graph alone, in this place.
+    pub fn bars(
+        &mut self,
+        key: impl Hash + Copy,
+        [l, t, r, foot]: [f32; 4],
+        past: impl DoubleEndedIterator<Item = f32>,
+        count: u64,
+        hot: f32,
+    ) {
+        let (step, end) = ((r - l) / PAST as f32, r);
         for (age, value) in past.rev().take(PAST).enumerate() {
-            let (r, value) = (R - age as f32 * step, value.clamp(0.0, 1.0));
+            let (r, value) = (end - age as f32 * step, value.clamp(0.0, 1.0));
             let [a, b, c, _] = if value > hot { super::HOT } else { self.accent(1.0) };
             // The past pales a little.
             let alpha = 0.95 - 0.5 * age as f32 / PAST as f32;
-            let rect = [r - step + 2.0, foot - (value * TALL).max(2.0), r, foot];
+            let rect = [r - step + 2.0, foot - (value * (foot - t)).max(2.0), r, foot];
             // Each reading keeps its name and moves on to the left.
             self.put((key, "column", count - age as u64), rect, block(2.0, [a, b, c, alpha]));
         }
-        self.y = foot + 12.0;
     }
 
     /// A week of columns from the oldest day to today, each `tall` between 0 and 1.

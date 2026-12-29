@@ -314,11 +314,32 @@ impl Mixer {
     }
 }
 
+/// Those of every device that plays, the one apps get first: an app needs a moment to follow to
+/// another one, and must not be gone from the list for as long.
 fn voices(all: &IMMDeviceEnumerator) -> Result<Vec<(Voice, Vec<ISimpleAudioVolume>)>> {
-    let mut known: Vec<(Voice, Vec<ISimpleAudioVolume>)> = Vec::new();
+    let mut known = Vec::new();
     // SAFETY: Plain COM calls.
     unsafe {
-        let sessions = player(all)?.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?.GetSessionEnumerator()?;
+        let first = player(all)?;
+        add_voices(&first, &mut known)?;
+        let (first, others) = (id_of(&first)?, all.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?);
+        for n in 0..others.GetCount()? {
+            // One that was just unplugged has nothing to say.
+            let other = others.Item(n).ok().filter(|other| id_of(other).is_ok_and(|id| id != first));
+            other.into_iter().for_each(|other| drop(add_voices(&other, &mut known)));
+        }
+    }
+    // Always in the same order; Windows itself comes last.
+    known.sort_by_key(|(voice, _)| (voice.exe.is_empty(), voice.name.to_lowercase()));
+    Ok(known)
+}
+
+/// # Safety
+/// The thread needs COM.
+unsafe fn add_voices(device: &IMMDevice, known: &mut Vec<(Voice, Vec<ISimpleAudioVolume>)>) -> Result<()> {
+    // SAFETY: Plain COM calls.
+    unsafe {
+        let sessions = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?.GetSessionEnumerator()?;
         for n in 0..sessions.GetCount()? {
             let session = sessions.GetSession(n).and_then(|one| one.cast::<IAudioSessionControl2>()).ok();
             let lives = |session: &IAudioSessionControl2| session.GetState() != Ok(AudioSessionStateExpired);
@@ -343,9 +364,7 @@ fn voices(all: &IMMDeviceEnumerator) -> Result<Vec<(Voice, Vec<ISimpleAudioVolum
             known.push((voice, vec![volume]));
         }
     }
-    // Always in the same order; Windows itself comes last.
-    known.sort_by_key(|(voice, _)| (voice.exe.is_empty(), voice.name.to_lowercase()));
-    Ok(known)
+    Ok(())
 }
 
 /// All that play, or all that hear.
@@ -414,6 +433,24 @@ mod tests {
             sound.set(volume);
         }
         assert_eq!(sound.get().map(|(v, m)| ((v - volume).abs() < 0.01, m)), Some((true, muted)));
+    }
+
+    /// Whichever device is chosen, the list stays as it is: nothing in the panel jumps.
+    #[test]
+    fn all_devices_tell_of_the_same_apps() {
+        // SAFETY: For the thread of this test.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let all = devices().unwrap();
+        let Ok(listed) = voices(&all) else { return println!("no sound here") };
+        for end in ends(&all, eRender).unwrap() {
+            let mut own = Vec::new();
+            // SAFETY: As above.
+            unsafe {
+                let device = all.GetDevice(&HSTRING::from(end.id)).unwrap();
+                add_voices(&device, &mut own).unwrap();
+            }
+            assert!(own.iter().all(|(voice, _)| listed.iter().any(|(known, _)| known.exe == voice.exe)));
+        }
     }
 
     #[test]

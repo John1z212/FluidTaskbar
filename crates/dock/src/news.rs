@@ -81,6 +81,45 @@ pub enum News {
     Explorer,
     /// Windows is shutting down, and the taskbar was given back.
     Over,
+    /// Somebody asks the dock to end.
+    End,
+}
+
+impl News {
+    /// What it is called in the log.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Pointer(_) => "pointer",
+            Self::Press(_) => "press",
+            Self::Panel(_) => "panel",
+            Self::Window(_) => "window",
+            Self::Captured(_) => "capture",
+            Self::Key(_) => "key",
+            Self::Icon(..) => "icon",
+            Self::Recent(..) => "recent files",
+            Self::Said(..) => "said",
+            Self::Start(_) => "start",
+            Self::Widgets(_) => "widgets",
+            Self::Picture => "picture",
+            Self::Card(..) => "card",
+            Self::Files { .. } => "files",
+            Self::Notes(..) => "notes",
+            Self::Toasts(_) => "toasts",
+            Self::Apps => "apps",
+            Self::Failed(_) => "failed",
+            Self::Locked(_) => "locked",
+            Self::ScreenOff(_) => "screen off",
+            Self::Power => "power",
+            Self::Fonts => "fonts",
+            Self::Time => "time",
+            Self::Layout => "layout",
+            Self::Wallpaper => "wallpaper",
+            Self::Space => "space",
+            Self::Explorer => "explorer",
+            Self::Over => "over",
+            Self::End => "end",
+        }
+    }
 }
 
 static NEWS: Mutex<Vec<News>> = Mutex::new(Vec::new());
@@ -152,6 +191,10 @@ pub enum Due {
     Ring,
     /// The taskbar of Windows has been shown for long enough.
     Peek,
+    /// See whether there is a newer version.
+    Update,
+    /// Write down how the dock is.
+    State,
     /// Make the bar again.
     Build,
 }

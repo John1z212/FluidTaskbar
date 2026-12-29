@@ -31,7 +31,6 @@ use crate::{
     page::{Face, INK, LINE, Page, SOFT, Then, block, id, symbol, text},
     panels::Panel,
     sources::OWN,
-    start::Over,
     widgets::{Known, Small, cover_key},
 };
 
@@ -306,9 +305,7 @@ pub fn tools_menu() -> Page {
     });
     menu.letter('r');
     menu.row('\u{E7E8}', say("Tắt máy, đăng xuất", "Shut down or sign out"), |content| {
-        content.panels.open = Some(Panel::Start);
-        content.begin_start();
-        let then = content.lay_over(Over::Powers);
+        let then = content.open_powers();
         content.start.letters = true;
         then
     });
@@ -406,14 +403,13 @@ pub fn widget_menu(widget: Widget, known: &Known, widgets: &Widgets) -> Page {
         _ => {}
     }
     let windows = match widget {
-        Sound | Quick | Mic => Some((say("Cài đặt âm thanh", "Sound settings"), "ms-settings:sound")),
+        Quick => Some((say("Cài đặt âm thanh", "Sound settings"), "ms-settings:sound")),
         Net => Some((say("Cài đặt mạng", "Network settings"), "ms-settings:network")),
         Disks => Some((say("Cài đặt lưu trữ", "Storage settings"), "ms-settings:storagesense")),
         Bin => Some((say("Mở thùng rác", "Open Recycle Bin"), "shell:RecycleBinFolder")),
-        Theme => Some((say("Cá nhân hóa", "Personalization"), "ms-settings:personalization")),
         Language => Some((say("Ngôn ngữ và bàn phím", "Language and keyboard"), "ms-settings:regionlanguage")),
         Devices => Some((say("Bluetooth và thiết bị", "Bluetooth & devices"), "ms-settings:bluetooth")),
-        Awake | Power => Some((say("Nguồn và pin", "Power & battery"), "ms-settings:powersleep")),
+        Power => Some((say("Nguồn và pin", "Power & battery"), "ms-settings:powersleep")),
         InUse => Some((say("Quyền riêng tư", "Privacy"), "ms-settings:privacy")),
         _ => None,
     };
@@ -430,6 +426,9 @@ pub fn widget_menu(widget: Widget, known: &Known, widgets: &Widgets) -> Page {
             Then::Close
         });
     };
+    if widget.only_calls() {
+        return common(menu);
+    }
     if widgets.place(widget) == Place::Dock {
         to(&mut menu, '\u{E70D}', say("Chuyển vào kho", "Move to Widgets"), Place::Drawer);
     }
@@ -441,6 +440,20 @@ pub fn widget_menu(widget: Widget, known: &Known, widgets: &Widgets) -> Page {
 
 pub fn dock_menu() -> Page {
     common(Menu::new(ItemKey::Clock))
+}
+
+/// What to do about a newer version of the dock. `can`: the dock can fetch it by itself.
+pub fn update_menu(version: &str, can: bool) -> Page {
+    let mut menu = Menu::new(ItemKey::Update);
+    menu.title(&format!("FluidTaskbar {version}"));
+    if can {
+        menu.row('\u{E896}', say("Cập nhật ngay", "Update now"), Content::get_update);
+    }
+    menu.row('\u{E8A7}', say("Xem bản mới", "See what's new"), Content::see_update);
+    menu.line();
+    menu.row('\u{E893}', say("Bỏ qua bản này", "Skip this version"), Content::skip_update);
+    menu.row('\u{ED1A}', say("Tắt tới khi mở lại dock", "Hide until next start"), Content::hide_update);
+    menu.done()
 }
 
 /// What the small icon of the dock offers: the shortest way out.

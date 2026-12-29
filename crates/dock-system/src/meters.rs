@@ -10,11 +10,16 @@ use windows::{
     Wdk::Graphics::Direct3D::*,
     Win32::{
         Foundation::{FILETIME, LUID},
-        Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1},
+        Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+        },
         NetworkManagement::IpHelper::{GetBestInterface, GetIfEntry2, MIB_IF_ROW2},
         System::{
             Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
-            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            SystemInformation::{
+                GetLogicalProcessorInformation, GlobalMemoryStatusEx, MEMORYSTATUSEX, RelationProcessorCore,
+                SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+            },
             Threading::GetSystemTimes,
         },
     },
@@ -52,15 +57,66 @@ pub fn battery() -> Option<Battery> {
     Some(Battery { percent: status.BatteryLifePercent, plugged: status.ACLineStatus == 1, lasts })
 }
 
-/// The real graphics cards, and how many engines each has.
-fn cards() -> Vec<(LUID, u32)> {
+/// What Windows says about the real graphics cards.
+fn real_cards() -> Vec<DXGI_ADAPTER_DESC1> {
     // SAFETY: Plain COM calls on objects that live until the end.
-    let mut all: Vec<LUID> = unsafe {
+    unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return Vec::new() };
         let all = (0..).map_while(|n| factory.EnumAdapters1(n).ok()).filter_map(|card| card.GetDesc1().ok());
-        let real = all.filter(|about| DXGI_ADAPTER_FLAG(about.Flags as i32) != DXGI_ADAPTER_FLAG_SOFTWARE);
-        real.map(|about| about.AdapterLuid).collect()
+        all.filter(|about| DXGI_ADAPTER_FLAG(about.Flags as i32) != DXGI_ADAPTER_FLAG_SOFTWARE).collect()
+    }
+}
+
+/// How many cores the processor has, and what the strongest graphics card is called. Takes a few
+/// milliseconds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Machine {
+    pub cores: usize,
+    pub card: String,
+}
+
+pub fn machine() -> Machine {
+    let strongest = real_cards().into_iter().max_by_key(|card| card.DedicatedVideoMemory);
+    let name = strongest.map(|card| {
+        let long = card.Description.iter().position(|unit| *unit == 0).unwrap_or(card.Description.len());
+        String::from_utf16_lossy(&card.Description[..long])
+    });
+    Machine { cores: cores(), card: short_name(&name.unwrap_or_default()) }
+}
+
+/// 0 if Windows does not tell.
+fn cores() -> usize {
+    let mut size = 0;
+    // SAFETY: Asks for the size first, and then gives as much.
+    let all = unsafe {
+        let _ = GetLogicalProcessorInformation(None, &mut size);
+        let one = size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+        let mut all = vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); size as usize / one];
+        let read = GetLogicalProcessorInformation(Some(all.as_mut_ptr()), &mut size);
+        if read.is_ok() { all } else { Vec::new() }
     };
+    all.iter().filter(|one| one.Relationship == RelationProcessorCore).count()
+}
+
+/// Such as "Arc 140T" for "Intel(R) Arc(TM) 140T GPU (16GB)".
+fn short_name(name: &str) -> String {
+    let (mut depth, mut open) = (0, String::new());
+    for letter in name.chars() {
+        match letter {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth == 0 => open.push(letter),
+            _ => {}
+        }
+    }
+    let known = ["NVIDIA", "Intel", "AMD", "GeForce", "Laptop", "GPU"];
+    let words: Vec<_> = open.split_whitespace().filter(|word| !known.contains(word)).collect();
+    if words.is_empty() { name.trim().into() } else { words.join(" ") }
+}
+
+/// The real graphics cards, and how many engines each has.
+fn cards() -> Vec<(LUID, u32)> {
+    let mut all: Vec<LUID> = real_cards().into_iter().map(|about| about.AdapterLuid).collect();
     all.dedup();
     all.into_iter().map(|card| (card, engines(card))).collect()
 }
@@ -267,6 +323,21 @@ mod tests {
             assert!((0.0..2e9).contains(&down) && (0.0..2e9).contains(&up));
         }
         assert!(battery().is_none_or(|battery| battery.percent <= 100));
+    }
+
+    #[test]
+    fn a_card_is_called_what_people_call_it() {
+        let names = [
+            ("Intel(R) Arc(TM) 140T GPU (16GB)", "Arc 140T"),
+            ("NVIDIA GeForce RTX 4060 Laptop GPU", "RTX 4060"),
+            ("AMD Radeon RX 6600 XT", "Radeon RX 6600 XT"),
+            ("Intel(R) UHD Graphics 620", "UHD Graphics 620"),
+            ("GPU", "GPU"),
+            ("", ""),
+        ];
+        names.iter().for_each(|(long, short)| assert_eq!(short_name(long), *short));
+        let machine = machine();
+        assert!((1..=std::thread::available_parallelism().unwrap().get()).contains(&machine.cores), "{machine:?}");
     }
 
     /// They run on the thread that draws.

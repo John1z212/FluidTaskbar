@@ -38,10 +38,20 @@ pub fn get((server, path): (&str, &str)) -> Option<String> {
 
 /// The same for a file, or for something that may not be there: that is an empty answer.
 pub fn look_up((server, path): (&str, &str)) -> Option<Vec<u8>> {
-    fetch(server, path).inspect_err(|e| log!("web: {server} does not answer: {e}")).ok()
+    fetch(server, path, LONGEST, &mut |_| {}).inspect_err(|e| log!("web: {server} does not answer: {e}")).ok()
 }
 
-fn fetch(server: &str, path: &str) -> Result<Vec<u8>> {
+/// Fetches a file of so many bytes, and tells how many there are so far.
+pub fn download((server, path): (&str, &str), size: usize, on: &mut dyn FnMut(usize)) -> Option<Vec<u8>> {
+    let all = fetch(server, path, size, on).inspect_err(|e| log!("web: {server} gives no file: {e}")).ok()?;
+    if all.len() != size {
+        log!("web: {server} gave {} bytes of {size}", all.len());
+    }
+    (all.len() == size).then_some(all)
+}
+
+/// Stops once there is more than `most`.
+fn fetch(server: &str, path: &str, most: usize, on: &mut dyn FnMut(usize)) -> Result<Vec<u8>> {
     let (server, path) = (HSTRING::from(server), HSTRING::from(path));
     // SAFETY: Every handle outlives those made from it; the buffers are as long as said.
     unsafe {
@@ -64,9 +74,10 @@ fn fetch(server: &str, path: &str) -> Result<Vec<u8>> {
             return Err(Error::new(HRESULT(-1), format!("it says {status}")));
         }
         let (mut answer, mut part, mut got) = (Vec::new(), [0_u8; 8192], 1);
-        while got > 0 && answer.len() <= LONGEST {
+        while got > 0 && answer.len() <= most {
             WinHttpReadData(request.0, part.as_mut_ptr().cast(), part.len() as u32, &mut got)?;
             answer.extend_from_slice(&part[..got as usize]);
+            on(answer.len());
         }
         Ok(answer)
     }

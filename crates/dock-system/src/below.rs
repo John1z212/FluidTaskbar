@@ -70,7 +70,9 @@ impl Below {
         Ok(Self { helper, without: without.to_vec(), pixels: Vec::new(), need })
     }
 
-    /// What `region` looks like now: rows of BGRA, four bytes a pixel, without gaps.
+    /// What `region` looks like now, half as wide and half as high: rows of BGRA, four bytes a pixel,
+    /// without gaps. The glass needs no more, and a panel is up to 10 MB otherwise, for every frame of
+    /// a film behind it.
     pub fn look(&mut self, region: Rect) -> Result<&[u8]> {
         if self.need.is_over(bytes(region), Instant::now()) {
             *self = Self::new(&self.without)?;
@@ -94,7 +96,25 @@ impl Drop for Below {
 }
 
 fn bytes(region: Rect) -> usize {
-    region.width() as usize * region.height() as usize * 4
+    (region.width() / 2) as usize * (region.height() / 2) as usize * 4
+}
+
+/// Mixes four pixels into one, as a graphics card does, and puts them at the end of `to`.
+fn halve(upper: &[u8], lower: &[u8], to: &mut Vec<u8>) {
+    // Two of the four parts of a pixel at a time, each with room for the sum.
+    const PARTS: u32 = 0x00ff_00ff;
+    let begin = to.len();
+    to.resize(begin + upper.len() / 8 * 4, 0);
+    let pairs = upper.as_chunks::<8>().0.iter().zip(lower.as_chunks::<8>().0);
+    for (out, (upper, lower)) in to[begin..].as_chunks_mut::<4>().0.iter_mut().zip(pairs) {
+        let both = |[a, b, c, d, e, f, g, h]: [u8; 8]| [[a, b, c, d], [e, f, g, h]].map(u32::from_le_bytes);
+        let ([a, b], [c, d]) = (both(*upper), both(*lower));
+        let mean = |shift: u32| {
+            let sum = [a, b, c, d].iter().fold(0x0002_0002, |sum, pixel| sum + (pixel >> shift & PARTS));
+            sum >> 2 & PARTS
+        };
+        *out = (mean(0) | mean(8) << 8).to_le_bytes();
+    }
 }
 
 /// The whole life of the helper, given what follows `HELPER`: the windows to leave out. A picture
@@ -143,7 +163,7 @@ struct Picture {
     size: (i32, i32),
     /// What is wanted of it, from its corner.
     asked: (i32, i32),
-    /// The rows of that, without gaps.
+    /// The rows of that, halved, without gaps.
     pixels: Vec<u8>,
 }
 
@@ -200,9 +220,9 @@ impl Lens {
         Ok(())
     }
 
-    /// Shows `on` the picture as it is now.
+    /// Shows `on` the picture as it is now, halved.
     fn look<T>(&mut self, region: Rect, on: impl FnOnce(&[u8]) -> T) -> Result<T> {
-        if region.width() <= 0 || region.height() <= 0 {
+        if region.width() < 2 || region.height() < 2 {
             return Err(E_INVALIDARG.into());
         }
         let asked = (region.width(), region.height());
@@ -251,9 +271,10 @@ unsafe extern "system" fn take(
         let (from, pitch) = (about.offset as usize, about.stride as usize);
         if fits && !data.is_null() && pitch >= row && from + rows.saturating_sub(1) * pitch + row <= about.cbSize {
             pixels.clear();
-            for y in 0..rows {
-                // SAFETY: Windows lends `cbSize` bytes, and the last row ends within them.
-                pixels.extend_from_slice(unsafe { from_raw_parts(data.cast::<u8>().add(from + y * pitch), row) });
+            // SAFETY: Windows lends `cbSize` bytes, and the last row ends within them.
+            let row = |y: usize| unsafe { from_raw_parts(data.cast::<u8>().add(from + y * pitch), row) };
+            for y in 0..rows / 2 {
+                halve(row(y * 2), row(y * 2 + 1), pixels);
             }
         }
     });
@@ -326,11 +347,19 @@ mod tests {
         let (_low, top) = (class(w!("BelowTestLow"), 0x0010_2030), class(w!("BelowTestTop"), 0x0040_5060));
         std::thread::sleep(std::time::Duration::from_millis(150));
         let middle = |pixels: &[u8]| {
-            let at = ((PLACE.height() / 2 * PLACE.width() + PLACE.width() / 2) * 4) as usize;
+            let at = ((PLACE.height() / 4 * PLACE.width() / 2 + PLACE.width() / 4) * 4) as usize;
             [pixels[at], pixels[at + 1], pixels[at + 2]]
         };
         let seen = |without: &[HWND]| Lens::new(without).unwrap().look(PLACE, middle).unwrap();
         assert_eq!((seen(&[HWND::default()]), seen(&[top])), ([0x40, 0x50, 0x60], [0x10, 0x20, 0x30]));
+    }
+
+    #[test]
+    fn four_pixels_become_one() {
+        let grey = |all: &[u8]| all.iter().flat_map(|v| [*v, 255 - *v, 0, 255]).collect::<Vec<_>>();
+        let mut to = vec![7];
+        halve(&grey(&[0, 40, 255, 255, 9]), &grey(&[80, 121, 255, 254, 9]), &mut to);
+        assert_eq!(to, [7, 60, 195, 0, 255, 255, 0, 0, 255], "the last one of an odd row is left out");
     }
 
     /// The place changes with every panel that opens, and Windows does not bear a lens whose size

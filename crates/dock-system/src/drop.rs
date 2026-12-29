@@ -1,6 +1,6 @@
 //! Files that are dragged onto the dock and out of it.
 
-use std::{cell::Cell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, thread};
+use std::{cell::Cell, ffi::OsString, mem::size_of, os::windows::ffi::OsStringExt, path::PathBuf};
 
 use windows::{
     Win32::{
@@ -13,13 +13,17 @@ use windows::{
         },
         UI::{
             Shell::*,
-            WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW},
+            WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, MSG, PM_NOREMOVE, PeekMessageW},
         },
     },
     core::{Ref, Result, implement},
 };
 
-use crate::{files::part_of, log, pins::can_pin};
+use crate::{
+    files::{bundle, with_ole},
+    pins::can_pin,
+    toasts::class_of,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DropNews {
@@ -155,35 +159,35 @@ fn paths(data: &IDataObject) -> Vec<PathBuf> {
     }
 }
 
-/// Lets the user carry a file to another program: the button is down now. That goes on in
-/// a thread of its own, so the dock keeps moving; `done` hears there that it is over. The file
-/// is copied or linked, never moved. Call it on the thread that had the pointer, once it has
-/// let go of that.
-pub fn carry(file: PathBuf, done: impl FnOnce() + Send + 'static) {
+/// Whether something is dragged from program to program now, such as files; not a window, nor
+/// the end of a marked text. Whoever drags it has a window of OLE hold the pointer meanwhile.
+pub fn is_carrying() -> bool {
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: A plain question about the thread in front; `info` carries its size.
+    unsafe { GetGUIThreadInfo(0, &mut info) }.is_ok() && class_of(info.hwndCapture) == "CLIPBRDWNDCLASS"
+}
+
+/// Lets the user carry files to another program: the button is down now. That goes on in
+/// a thread of its own, so the dock keeps moving. The files are copied or linked, never moved.
+/// Call it on the thread that had the pointer, once it has let go of that.
+pub fn carry(files: Vec<PathBuf>) {
     // SAFETY: Plain question.
     let from = unsafe { GetCurrentThreadId() };
-    let run = move || {
+    with_ole("carry", move || {
         // SAFETY: Balanced calls on this thread. The button that is down belongs to the
         // other thread, so both share what they know about the pointer until the end.
         unsafe {
-            if OleInitialize(None).is_ok() {
-                let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
-                let me = GetCurrentThreadId();
-                let shared = AttachThreadInput(me, from, true).as_bool();
-                if let Ok(data) = part_of::<IDataObject>(&file, &BHID_DataObject) {
-                    let _ = SHDoDragDrop(None, &data, None, DROPEFFECT_COPY | DROPEFFECT_LINK);
-                }
-                if shared {
-                    let _ = AttachThreadInput(me, from, false);
-                }
-                OleUninitialize();
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+            let me = GetCurrentThreadId();
+            let shared = AttachThreadInput(me, from, true).as_bool();
+            let done = bundle(&files)
+                .and_then(|data| SHDoDragDrop(None, &data, None, DROPEFFECT_COPY | DROPEFFECT_LINK).map(drop));
+            if shared {
+                let _ = AttachThreadInput(me, from, false);
             }
+            done
         }
-        done();
-    };
-    if let Err(e) = thread::Builder::new().name("carry".into()).spawn(run) {
-        log!("carry: no thread for it: {e}");
-    }
+    });
 }
 
 #[cfg(test)]
@@ -211,7 +215,7 @@ mod tests {
         // SAFETY: As Windows calls them while something is dragged.
         unsafe {
             OleInitialize(None).unwrap();
-            let data: IDataObject = part_of(file, &BHID_DataObject).unwrap();
+            let data = bundle(&[file.into()]).unwrap();
             target.DragEnter(&data, none, at, &mut effect).unwrap();
             effect = offered;
             target.DragOver(none, at, &mut effect).unwrap();
@@ -239,5 +243,23 @@ mod tests {
         assert!(!heard.borrow().iter().any(|news| matches!(news, DropNews::Files(..))));
         assert!(file.exists());
         fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn files_of_several_folders_go_together_without_those_that_are_gone() {
+        let folder = std::env::temp_dir().join(format!("dock-bó-{}", std::process::id()));
+        let files = ["a/một.txt", "b/two.txt", "b/three"].map(|name| folder.join(name.replace('/', "\\")));
+        fs::create_dir_all(&files[2]).unwrap();
+        fs::create_dir_all(folder.join("a")).unwrap();
+        files[..2].iter().for_each(|file| fs::write(file, "x").unwrap());
+        let mut asked = files.to_vec();
+        asked.insert(1, folder.join("gone.txt"));
+        // SAFETY: For the calls on this thread.
+        unsafe { OleInitialize(None) }.unwrap();
+        let names =
+            |files: &[PathBuf]| files.iter().map(|file| file.file_name().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&paths(&bundle(&asked).unwrap())), names(&files));
+        assert!(bundle(&asked[1..2]).is_err(), "nothing is left to carry");
+        fs::remove_dir_all(folder).unwrap();
     }
 }

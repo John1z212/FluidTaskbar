@@ -1,7 +1,13 @@
 //! How the dock and its guard find each other. The guard is a second process of the
 //! same program that gives the taskbar back when the dock dies.
 
-use std::{io, os::windows::process::CommandExt, process::Command, time::Duration};
+use std::{
+    io,
+    os::windows::process::CommandExt,
+    path::Path,
+    process::{Child, Command},
+    time::Duration,
+};
 
 use windows::{
     Win32::{
@@ -15,6 +21,8 @@ use windows::{
 pub const LAUNCH: &str = "--launch";
 pub const WATCH: &str = "--watch";
 pub const RESTORE: &str = "--restore";
+/// Not the guard: puts a newer version in the place of this one.
+pub const RENEW: &str = "--renew";
 
 fn ready_event(pid: u32) -> HSTRING {
     format!("Local\\dock-guard-ready-{pid}").into()
@@ -41,23 +49,32 @@ pub fn start(hwnd: isize, args: &[String], wait: Duration) -> io::Result<bool> {
 /// Starts it outside of this program's group and job, so that ending the dock with all it
 /// started does not take the guard along.
 pub fn spawn(mode: &str, pid: u32, hwnd: isize, args: &[String]) -> io::Result<()> {
-    let exe = std::env::current_exe()?;
+    spawn_from(&std::env::current_exe()?, mode, pid, hwnd, args)
+}
+
+/// The same with another copy of this program.
+pub fn spawn_from(exe: &Path, mode: &str, pid: u32, hwnd: isize, args: &[String]) -> io::Result<()> {
     let start = |flags: PROCESS_CREATION_FLAGS| {
         let flags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | flags).0;
-        Command::new(&exe).args([mode, &pid.to_string(), &hwnd.to_string()]).args(args).creation_flags(flags).spawn()
+        Command::new(exe).args([mode, &pid.to_string(), &hwnd.to_string()]).args(args).creation_flags(flags).spawn()
     };
     // Some jobs do not allow leaving them.
     start(CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(Default::default())).map(drop)
 }
 
 /// Starts the dock as the user does. The guard's own low priority must not pass on.
-pub fn spawn_dock(args: &[String]) -> io::Result<()> {
-    Command::new(std::env::current_exe()?).args(args).creation_flags(NORMAL_PRIORITY_CLASS.0).spawn().map(drop)
+pub fn spawn_dock(exe: &Path, args: &[String]) -> io::Result<Child> {
+    Command::new(exe).args(args).creation_flags(NORMAL_PRIORITY_CLASS.0).spawn()
 }
 
 /// Whether a guard watches this program.
 pub fn is_alive() -> bool {
-    let name = alive_mutex(std::process::id());
+    watches(std::process::id())
+}
+
+/// Whether a guard watches that one.
+pub fn watches(pid: u32) -> bool {
+    let name = alive_mutex(pid);
     // SAFETY: A valid name; `Owned` closes the handle.
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name).map(|mutex| Owned::new(mutex)) }.is_ok()
 }

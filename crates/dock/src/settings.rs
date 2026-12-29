@@ -73,22 +73,15 @@ const TABS: [(Tab, (&str, &str), char); 7] = [
 ];
 
 /// The widgets, in groups that fit on a page. The last is none: the order of those on the dock.
-const GROUPS: [((&str, &str), &[Widget]); 8] = [
-    (("Máy", "PC"), &[Widget::System, Widget::Net, Widget::Disks, Widget::Bin, Widget::Busy, Widget::Heat]),
-    (
-        ("Điều khiển", "Controls"),
-        &[Widget::Quick, Widget::Sound, Widget::Mic, Widget::Theme, Widget::Language, Widget::Desktop],
-    ),
-    (("Công cụ", "Tools"), &[Widget::Awake, Widget::Power, Widget::Shot, Widget::Title, Widget::Colour]),
-    (
-        ("Thời gian", "Time"),
-        &[Widget::Timer, Widget::Pomodoro, Widget::Stopwatch, Widget::Days, Widget::Reminders, Widget::Cities],
-    ),
+const GROUPS: [((&str, &str), &[Widget]); 7] = [
+    (("Máy", "PC"), &[Widget::System, Widget::Net, Widget::Disks, Widget::Bin]),
+    (("Điều khiển", "Controls"), &[Widget::Quick, Widget::Language, Widget::Desktop, Widget::Title]),
+    (("Thời gian", "Time"), &[Widget::Timer, Widget::Pomodoro, Widget::Stopwatch, Widget::Days, Widget::Cities]),
     (
         ("Ghi nhanh", "Quick notes"),
         &[Widget::Tasks, Widget::Notes, Widget::Files, Widget::Calc, Widget::Clips, Widget::Recent],
     ),
-    (("Theo dõi", "Tracking"), &[Widget::Usage, Widget::InUse, Widget::Devices, Widget::Claude]),
+    (("Theo dõi", "Tracking"), &[Widget::InUse, Widget::Devices, Widget::Claude]),
     (
         ("Tin và nhạc", "News & music"),
         &[Widget::Music, Widget::Lyrics, Widget::Waves, Widget::Weather, Widget::Rates, Widget::Coins],
@@ -97,9 +90,9 @@ const GROUPS: [((&str, &str), &[Widget]); 8] = [
 ];
 /// Where these are in `GROUPS`: below them stands more than the widgets.
 const MACHINE: usize = 0;
-const TIME: usize = 3;
-const NEWS: usize = 6;
-pub const ORDER: usize = 7;
+const TIME: usize = 2;
+const NEWS: usize = 5;
+pub const ORDER: usize = 6;
 
 /// What the sheet remembers while it is open.
 #[derive(Default)]
@@ -184,7 +177,7 @@ fn known<T: Copy + PartialEq + 'static>(
 fn reset(config: &mut Config) {
     let fresh = Config::fresh(config.speech);
     let was = replace(config, fresh);
-    (config.pins, config.start) = (was.pins, was.start);
+    (config.pins, config.start, config.skipped) = (was.pins, was.start, was.skipped);
     (config.widgets.city, config.options.mine) = (was.widgets.city, was.options.mine);
 }
 
@@ -557,7 +550,8 @@ impl Sheet<'_, '_> {
         let (group, typed) = (*group, field.text().trim());
         self.groups(typed.is_empty().then_some(group));
         let wanted = |w: &Widget| if typed.is_empty() { GROUPS[group].1.contains(w) } else { w.fits(typed) };
-        let mut found: Vec<Widget> = Widget::ALL.iter().copied().filter(wanted).collect();
+        let there = Widget::ALL.iter().copied().filter(|widget| !widget.only_calls());
+        let mut found: Vec<Widget> = there.filter(wanted).collect();
         // What is called so comes before what only has to do with it.
         let query = plain(typed);
         found.sort_by_key(|widget| rank(&query, &plain(widget.name())).unwrap_or(u32::MAX));
@@ -828,6 +822,7 @@ impl Sheet<'_, '_> {
         );
         self.toggle(Toggle::Banners);
         self.toggle(Toggle::Everything);
+        self.toggle(Toggle::Updates);
         self.y += REST;
         self.hidden();
         self.y += REST;
@@ -922,7 +917,7 @@ impl Sheet<'_, '_> {
             self.toggle(Toggle::Home);
         }
         let name = |exe: &str| {
-            let stem = exe.trim_end_matches(".exe");
+            let stem = if exe == "avpui.exe" { "kaspersky" } else { exe.trim_end_matches(".exe") };
             let mut letters = stem.chars();
             letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
         };

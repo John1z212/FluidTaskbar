@@ -61,17 +61,33 @@ pub enum Press {
 }
 
 /// Whether an app tells of a call: that one is for the app itself.
-pub fn is_call(parts: &[Part]) -> bool {
+fn is_call(parts: &[Part]) -> bool {
     const CALLS: [&str; 9] =
         ["nghe", "từ chối", "chấp nhận", "answer", "decline", "accept", "reject", "cuộc gọi đến", "incoming call"];
     let says = |part: &Part| part.name.trim().to_lowercase();
     parts.iter().any(|part| CALLS.iter().any(|word| says(part).starts_with(word)) && part.kind != Kind::Text)
 }
 
+/// Programs that guard the computer: what they ask the user in a window of theirs has to be
+/// answered there.
+const GUARDS: [&str; 1] = ["avpui.exe"];
+
+/// Whether what an app draws is for the app itself: a call, or a question of a guard.
+pub fn is_its_own(parts: &[Part], exe: &str) -> bool {
+    const CLOSE: [&str; 5] = ["close", "đóng", "dismiss", "hide", "ẩn"];
+    let guard = GUARDS.iter().any(|guard| exe.to_lowercase().ends_with(guard));
+    let asks = |part: &Part| {
+        let name = part.name.trim().to_lowercase();
+        let closes = is_sign(&name) || part.id.to_lowercase().contains("close") || CLOSE.contains(&&*name);
+        matches!(part.kind, Kind::Button | Kind::Field | Kind::Choice) && part.on && !closes
+    };
+    is_call(parts) || guard && parts.iter().any(asks)
+}
+
 /// What an app says in a window of its own that looks like a notification. `None` without any
-/// text, or for a call.
+/// text, or if it is for the app itself.
 pub fn own(parts: &[Part], exe: &str, app: &str) -> Option<Toast> {
-    if is_call(parts) {
+    if is_its_own(parts, exe) {
         return None;
     }
     let mut texts: Vec<(usize, &str)> = Vec::new();
@@ -109,6 +125,11 @@ impl Says {
 
     pub fn new(said: u64, size: (i32, i32), now: Instant) -> Self {
         Self { said, size, since: now, grown: None }
+    }
+
+    /// Whether this is what was said last.
+    pub fn is(&self, said: u64) -> bool {
+        self.said == said
     }
 
     /// Whether what stands there now is a new message.
@@ -241,6 +262,17 @@ mod tests {
         assert_eq!(read(&[(Text, "", "Mai"), (Button, "", "Từ chối"), (Button, "", "Nghe máy")]), None);
         // The word alone is no call.
         assert!(read(&[(Text, "", "Mai"), (Text, "", "Nghe nhạc không?")]).is_some());
+    }
+
+    #[test]
+    fn what_a_guard_asks_stays_in_its_window() {
+        use Kind::*;
+        let says = [(Text, "", "Cập nhật xong"), (Button, "", "Đóng"), (Button, "", "\u{E711}")];
+        let asks = [(Text, "", "Cho phép kết nối?"), (Button, "", "Cho phép"), (Button, "", "Chặn")];
+        let guard = r"C:\Program Files (x86)\Kaspersky Lab\avpui.exe";
+        assert!(own(&parts(&says), guard, "Kaspersky").is_some());
+        assert_eq!(own(&parts(&asks), guard, "Kaspersky"), None);
+        assert!(own(&parts(&asks), r"C:\zalo.exe", "Zalo").is_some());
     }
 
     #[test]

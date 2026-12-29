@@ -2,13 +2,13 @@
 //! in units of 1/96 inch.
 
 use dock_core::{
+    apps::AppKey,
     calc::number_text,
     cities::{ahead_text, called, find},
     claude::{Ledger, Used, WEEK, WINDOW, model_name, tokens_text, week_at},
     clips::beginning,
     clock::{day_at, hour_text, weekday_short},
     colour::{hex_text, is_light, rgb_text},
-    desk::size_text,
     rates::{Price, change_text, worth_text},
     row::ItemKey,
     says,
@@ -17,10 +17,14 @@ use dock_core::{
     usage::span_text,
 };
 use dock_render::Align;
-use dock_system::{busy::Load, in_use::InUse, meters::Heat, pick::pick};
+use dock_system::{
+    busy::{Load, MOST},
+    in_use::InUse,
+    pick::pick,
+};
 
 use super::{
-    HOT, Prices, Small, TOO_WARM, columns, cover_key, device_name,
+    HOT, Prices, Small, columns, cover_key, device_name, percent,
     sheet::{L, R, Sheet},
 };
 use crate::{
@@ -33,8 +37,8 @@ use crate::{
     sources::later,
 };
 
-/// The coldest and the warmest a column of the graph can say.
-const SCALE: (f32, f32) = (30.0, 100.0);
+/// How tall one of those is that take the most.
+pub const LOAD: f32 = 37.0;
 /// So many cities are offered while one types, and so many apps are told by their use.
 const OFFERS: usize = 5;
 const APPS: usize = 12;
@@ -44,61 +48,48 @@ const LINES: (usize, usize) = (2, 7);
 /// A price that rises.
 const RISES: [f32; 4] = [0.45, 0.88, 0.60, 1.0];
 
+/// Has the user pick a colour from the screen, which is kept.
+pub fn pick_colour() -> Then {
+    pick(|colour| {
+        later(move |content| colour.into_iter().for_each(|colour| content.keep_colour(colour)));
+    });
+    Then::Close
+}
+
 impl Sheet<'_> {
-    pub fn busy(&mut self) {
-        let (busy, accent) = (&self.known.busy, self.accent(1.0));
-        self.title("CPU", "");
-        if busy.cpu.is_empty() {
+    /// Who takes the most of something. `of`: which part of it, from 0 to 1.
+    pub fn loads(&mut self, title: &'static str, loads: &[Load], of: impl Fn(&Load) -> f32) {
+        self.title(title, "");
+        let (top, accent) = (self.y, self.accent(1.0));
+        if loads.is_empty() {
             self.nothing(&[say("Đang đo, chờ hai giây.", "Measuring, please wait two seconds.")]);
         }
-        for Load { name, cpu, .. } in &busy.cpu {
-            let says = format!("{}%", number_text((f64::from(*cpu) * 1000.0).round() / 10.0));
-            self.gauge(("cpu", name), name, says, *cpu, if *cpu > 0.5 { HOT } else { accent });
+        for (n, load) in loads.iter().enumerate() {
+            let (t, part) = (top + n as f32 * LOAD, of(load).clamp(0.0, 1.0));
+            let (key, colour) = ((title, &*load.name), if part > 0.5 { HOT } else { accent });
+            let face = if load.exe.is_empty() { symbol('\u{ECAA}', 14.0, SOFT) } else { self.icon(load) };
+            self.put((key, "icon"), [L, t + 1.0, L + 18.0, t + 19.0], face);
+            self.left((key, "name"), [L + 27.0, t, R - 58.0, t + 20.0], &*load.name, (13.0, 400, INK));
+            // Of little the tenths matter.
+            let says = if part < 0.0995 {
+                format!("{}%", number_text((f64::from(part) * 1000.0).round() / 10.0))
+            } else {
+                percent(part)
+            };
+            self.right((key, "says"), [R - 56.0, t, R, t + 20.0], says, (13.0, 600, INK));
+            self.put((key, "groove"), [L, t + 24.0, R, t + 28.0], block(2.0, GROOVE));
+            let to = L + ((R - L) * part).max(4.0);
+            self.put((key, "full"), [L, t + 24.0, to, t + 28.0], block(2.0, colour));
         }
-        self.line("ram");
-        self.title("RAM", "");
-        let most = busy.ram.first().map_or(1, |load| load.ram).max(1) as f32;
-        for Load { name, ram, .. } in &busy.ram {
-            self.gauge(("ram", name), name, size_text(*ram as f64), *ram as f32 / most, accent);
-        }
-        self.line("end");
-        self.link('\u{E9D9}', say("Mở Task Manager", "Open Task Manager"), "taskmgr.exe");
+        // As tall before anybody is known, or the panel would jump.
+        self.y = top + MOST as f32 * LOAD;
     }
 
-    pub fn heat(&mut self) {
-        let known = self.known;
-        match known.heat {
-            Heat::Celsius(celsius) => {
-                let warmth = match celsius {
-                    ..60.0 => say("Mát", "Cool"),
-                    ..78.0 => say("Ấm", "Warm"),
-                    ..TOO_WARM => say("Nóng", "Hot"),
-                    _ => say("Quá nóng", "Too hot"),
-                };
-                self.big(self.degrees(celsius), 44.0, if celsius >= TOO_WARM { HOT } else { INK });
-                self.middle(("warmth", warmth), [L, self.y - 1.0, R, self.y + 17.0], warmth, (13.0, 400, SOFT));
-                self.y += 24.0;
-            }
-            Heat::Rests => {
-                self.big(say("Đang nghỉ", "Asleep"), 32.0, INK);
-                self.nothing(&[
-                    say("Card đồ họa rời không có việc.", "The graphics card has nothing to do."),
-                    say("Dock không gọi nó dậy chỉ để đo.", "The dock does not wake it up just to measure."),
-                ]);
-            }
-            Heat::Unknown => {
-                self.title(say("Nhiệt độ GPU", "GPU temp"), "");
-                self.nothing(&[say(
-                    "Card đồ họa của máy không cho biết nhiệt độ.",
-                    "No temperature from this graphics card.",
-                )]);
-            }
-        }
-        if !known.heats.list.is_empty() {
-            let part = |celsius: &f32| (celsius - SCALE.0) / (SCALE.1 - SCALE.0);
-            self.graph("heat", known.heats.list.iter().map(part), known.heats.count, 1.0);
-            self.small_print(say("Một phút vừa qua", "The last minute"), SOFT);
-        }
+    /// The icon that Start has for this program, or that of its file.
+    fn icon(&self, load: &Load) -> Face {
+        let known = AppKey::new(load.app_id.as_deref(), &load.exe);
+        let known = Some(known).filter(|key| self.content.start.app(key).is_some());
+        Face::Icon(known.unwrap_or_else(|| AppKey::new(None, &load.exe)))
     }
 
     /// The small icons that do not stand on the bar, five in a row.
@@ -626,16 +617,13 @@ impl Sheet<'_> {
 
     pub fn colours(&mut self) {
         let colours = &self.known.things.colours;
-        self.title(
-            say("Lấy mã màu", "Color picker"),
-            if colours.is_empty() { "" } else { say("Bấm để chép", "Click to copy") },
-        );
+        self.head(say("Lấy mã màu", "Color picker"), None, |_, _| {});
         self.button('\u{EF3C}', say("Chọn một điểm trên màn hình", "Pick a point on the screen"), |_| {
-            pick(|colour| {
-                later(move |content| colour.into_iter().for_each(|colour| content.keep_colour(colour)));
-            });
-            Then::Close
+            pick_colour()
         });
+        if !colours.is_empty() {
+            self.small_print(say("Bấm một màu để chép mã của nó.", "Click a color to copy its code."), SOFT);
+        }
         self.y += 6.0;
         if colours.is_empty() {
             self.nothing(&[say("Màu đã lấy sẽ nằm lại ở đây.", "Colors you pick will stay here.")]);

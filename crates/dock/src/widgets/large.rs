@@ -11,24 +11,28 @@ use dock_core::{
 use dock_render::Align;
 use dock_system::{
     actions::{open, press_windows},
+    busy::Load,
     links::{Link, Net},
-    meters::{Battery, Reading},
+    meters::{Battery, Heat, Reading},
     music::{Track, Wish},
+    power::{Mode, Power},
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_A;
 
 use super::{
-    EMPTY, Glance, HOT, Known, battery_sign, cover_key, emoji, face, glance, is_play,
-    links::{Room, friends_say, wifi_says},
+    EMPTY, Glance, HOT, Known, TOO_WARM, battery_sign, cover_key, emoji, face, glance, is_play,
+    links::{Door, Room, friends_say, wifi_says},
     net_name, net_signs, percent,
-    sheet::{Knob, L, R, ROW, Sheet, WIDE},
+    sheet::{Knob, L, R, Sheet, WIDE},
     volume_signs,
+    watch::{LOAD, pick_colour},
 };
 use crate::{
     content::Content,
-    page::{DEEP, FILL, Face, GROOVE, INK, Page, Part, SOFT, Then, Width, block, drawn, id, symbol, text},
+    page::{DEEP, FILL, Face, GROOVE, INK, LINE, Page, Part, SOFT, Then, Width, block, drawn, id, symbol, text},
     settings::Tab,
     shelf::at_once,
+    start::turn_off,
 };
 
 /// How tall the large and the small tiles are, how wide the small ones, and how far all of them
@@ -112,9 +116,14 @@ fn battery_text(battery: Battery) -> String {
         Battery { plugged: true, percent: 100, .. } => say("Đã sạc đầy", "Fully charged").into(),
         Battery { plugged: true, .. } => say("Đang cắm sạc", "Charging").into(),
         Battery { lasts: Some(minutes), .. } if minutes >= 60 => {
-            says!("Còn khoảng {} giờ {} phút", "About {} h {} min left", minutes / 60, minutes % 60)
+            let (hours, minutes) = (minutes / 60, minutes % 60);
+            if hours < 10 {
+                says!("Còn {hours} giờ {minutes} phút", "{hours} h {minutes} min left")
+            } else {
+                says!("Còn {hours} giờ", "{hours} h left")
+            }
         }
-        Battery { lasts: Some(minutes), .. } => says!("Còn khoảng {minutes} phút", "About {minutes} min left"),
+        Battery { lasts: Some(minutes), .. } => says!("Còn {minutes} phút", "{minutes} min left"),
         Battery { lasts: None, .. } => say("Đang dùng pin", "On battery").into(),
     }
 }
@@ -169,7 +178,7 @@ impl Sheet<'_> {
         let (ink, soft) = if seen.on { (DEEP, DEEP) } else { (INK, SOFT) };
         let bed = block(14.0, if seen.on { self.accent(0.92) } else { FILL });
         self.put((widget, "tile"), [l, t, l + wide, t + tall], bed)
-            .does(move |content| at_once(widget, content).unwrap_or_else(|| content.open_widget(widget)));
+            .does(move |content| at_once(widget).unwrap_or_else(|| content.open_widget(widget)));
         let sign = symbol(seen.sign, 18.0, if seen.calls { HOT } else { ink });
         self.put((widget, "sign"), [l + 8.0, t + 7.0, l + 32.0, t + 33.0], sign);
         let (from, to) = (l + 10.0, l + wide - 4.0);
@@ -178,17 +187,8 @@ impl Sheet<'_> {
     }
 
     pub fn quick(&mut self) {
-        let Known { links, volume, brightness, .. } = self.known;
-        type Turns = fn(&mut Content, bool);
-        let mic = self.known.mix.mic;
-        let tiles: [(char, &str, Option<bool>, Turns); 2] = [
-            ('\u{E74F}', say("Tắt tiếng", "Muted"), volume.map(|(_, muted)| muted), |content, on| {
-                content.shelf.mute(on)
-            }),
-            ('\u{EC54}', say("Tắt mic", "Mic off"), mic, |content, on| content.shelf.mute_mic(on)),
-        ];
-        let tiles: Vec<_> =
-            tiles.into_iter().filter_map(|(sign, name, on, does)| Some((sign, name, on?, does))).collect();
+        let known = self.known;
+        let Known { links, volume, brightness, mix, .. } = known;
         // The door to the networks says which one it is.
         if !matches!(links.net, Net::Wifi(..)) || links.wifi.is_none() {
             let (t, b) = (self.y, self.y + 26.0);
@@ -196,65 +196,161 @@ impl Sheet<'_> {
             self.left("net", [L + 30.0, t, R, b], net_name(&links.net), (14.0, 600, INK));
             self.y = b + 10.0;
         }
-        let friends = friends_say(self.known.friends.as_deref(), links.bluetooth == Some(true));
-        let wifi = wifi_says(&links.net, links.wifi == Some(true));
-        let doors = [
-            ('\u{E701}', "Wi-Fi", wifi, links.wifi, Link::Wifi),
-            ('\u{E702}', "Bluetooth", &*friends, links.bluetooth, Link::Bluetooth),
-        ];
-        let doors: Vec<_> = doors.into_iter().filter_map(|(a, b, c, on, link)| Some((a, b, c, on?, link))).collect();
-        if !doors.is_empty() {
-            let wide = (R - L + GAP) / doors.len() as f32 - GAP;
-            for (n, (sign, name, says, on, link)) in doors.iter().enumerate() {
+        let friends = friends_say(known.friends.as_deref(), links.bluetooth == Some(true));
+        let loud = volume.is_some_and(|(_, muted)| !muted);
+        let output = mix.outputs.iter().find(|output| output.on).map_or("", |output| &output.name);
+        let flies = known.flies();
+        let mut doors = Vec::new();
+        if let Some(on) = links.wifi {
+            let (says, turns) =
+                (wifi_says(&links.net, on), |content: &mut Content, on| content.shelf.turn(Link::Wifi, on));
+            doors.push(Door { sign: '\u{E701}', name: "Wi-Fi", says, on, turns, room: Some(Room::Wifi) });
+        }
+        if let Some(on) = links.bluetooth {
+            let turns = |content: &mut Content, on| content.shelf.turn(Link::Bluetooth, on);
+            let (sign, name) = ('\u{E702}', "Bluetooth");
+            doors.push(Door { sign, name, says: &friends, on, turns, room: Some(Room::Bluetooth) });
+        }
+        doors.push(Door {
+            sign: if loud { '\u{E767}' } else { '\u{E74F}' },
+            name: say("Âm thanh", "Sound"),
+            says: if volume.is_some() && !loud { say("Đã tắt tiếng", "Muted") } else { output },
+            on: loud,
+            turns: |content, on| content.shelf.mute(!on),
+            room: Some(Room::Sound),
+        });
+        if let Some(on) = flies {
+            doors.push(Door {
+                sign: '\u{E709}',
+                name: say("Máy bay", "Airplane"),
+                says: if on { say("Đang bật", "On") } else { say("Đang tắt", "Off") },
+                on,
+                turns: |content, on| content.shelf.fly(on),
+                room: None,
+            });
+        }
+        for pair in doors.chunks(2) {
+            let wide = (R - L + GAP) / pair.len() as f32 - GAP;
+            for (n, door) in pair.iter().enumerate() {
                 let l = L + n as f32 * (wide + GAP);
-                self.door((l, l + wide), (*sign, *name, *says), *on, *link);
+                self.door((l, l + wide), door);
             }
             self.y += 60.0;
-        }
-        if !tiles.is_empty() {
-            const TALL: f32 = 40.0;
-            let wide = (R - L + GAP) / tiles.len() as f32 - GAP;
-            for (n, (sign, name, on, does)) in tiles.into_iter().enumerate() {
-                let (l, t) = (L + n as f32 * (wide + GAP), self.y);
-                let (ink, bed, weight) = if on { (DEEP, self.accent(0.92), 600) } else { (INK, FILL, 400) };
-                self.put(("tile", name), [l, t, l + wide, t + TALL], block(13.0, bed)).does(move |content| {
-                    does(content, !on);
-                    Then::Stay
-                });
-                self.put(("tile sign", name), [l + 10.0, t, l + 30.0, t + TALL], symbol(sign, 15.0, ink));
-                self.left(("tile name", name), [l + 38.0, t, l + wide - 6.0, t + TALL], name, (12.5, weight, ink));
-            }
-            self.y += TALL + 10.0;
-        }
-        if let Some((at, _)) = *volume {
-            let sets = |content: &mut Content, along, _| content.shelf.set_volume(along);
-            let (t, more) = (self.y, [R - 22.0, self.y, R + 8.0, self.y + ROW]);
-            self.level_to(R - 28.0, Knob { key: id("volume"), at, step: NOTCH, sets }, volume_signs(*volume).0, at);
-            self.put("volume more", more, Face::Area).does(|content| content.enter(Room::Sound));
-            self.put("volume more sign", [R - 16.0, t, R, t + ROW], symbol('\u{E76C}', 11.0, SOFT));
         }
         if let Some(percent) = brightness {
             let at = f32::from(*percent) / 100.0;
             let sets = |content: &mut Content, along: f32, _| {
                 content.shelf.set_brightness((along * 100.0).round() as u8);
             };
-            self.level_to(R - 28.0, Knob { key: id("brightness"), at, step: 0.05, sets }, '\u{E706}', at);
+            self.level(Knob { key: id("brightness"), at, step: 0.05, sets }, '\u{E706}', at);
         }
-        self.battery();
+        if let Some((at, _)) = *volume {
+            let sets = |content: &mut Content, along, _| content.shelf.set_volume(along);
+            self.level(Knob { key: id("volume"), at, step: NOTCH, sets }, volume_signs(*volume).0, at);
+        }
+        self.y += 6.0;
+        self.switches();
         self.line("end");
-        self.button('\u{E9E9}', say("Cài đặt nhanh của Windows", "Windows quick settings"), |_| {
-            press_windows(Some(VK_A));
-            Then::Close
-        });
+        self.foot();
     }
 
-    fn battery(&mut self) {
-        let Some(battery) = self.known.battery else { return };
-        let (t, b) = (self.y, self.y + ROW);
-        self.put("battery sign", [L, t, L + 20.0, b], drawn(battery_sign(battery), INK));
-        self.left("battery", [L + 32.0, t, R - 76.0, b], battery_text(battery), (13.0, 400, INK));
-        self.right("battery value", [R - 72.0, t, R - 28.0, b], format!("{}%", battery.percent), (13.0, 600, INK));
+    /// The small tiles: what is switched or taken with one click.
+    fn switches(&mut self) {
+        const TALL: f32 = 56.0;
+        const ACROSS: usize = 4;
+        let (known, mix) = (self.known, &self.known.mix);
+        // Until the programs that play and hear are known, nobody knows whether there is a microphone.
+        let mic = mix.mic.or((mix.outputs.is_empty() && mix.inputs.is_empty()).then_some(false));
+        let mode = match known.mode {
+            Some(Mode::Saving) => say("Tiết kiệm", "Saver"),
+            Some(Mode::Fast) => say("Hiệu suất", "Fast"),
+            _ => say("Cân bằng", "Balanced"),
+        };
+        type Turns = fn(&mut Content, bool) -> Then;
+        let all: [(char, &str, Option<bool>, Turns); 8] = [
+            ('\u{EC4A}', mode, known.mode.map(|mode| mode != Mode::Balanced), |content, _| {
+                let next = content.shelf.known.mode.map(Mode::next);
+                next.into_iter().for_each(|next| content.shelf.set_mode(next));
+                Then::Stay
+            }),
+            ('\u{E708}', say("Yên tĩnh", "Quiet"), self.content.inbox.quiet, Content::hush),
+            ('\u{F08C}', say("Đèn đêm", "Night light"), known.warm, |content, on| {
+                content.shelf.set_warm(on);
+                Then::Stay
+            }),
+            ('\u{E793}', say("Tối", "Dark"), Some(known.dark), |content, on| {
+                content.shelf.go_dark(on);
+                Then::Stay
+            }),
+            ('\u{EC32}', say("Giữ thức", "Stay awake"), Some(known.awake), |content, on| {
+                content.shelf.stay_awake(on);
+                Then::Stay
+            }),
+            ('\u{EC54}', say("Tắt mic", "Mic off"), mic, |content, on| {
+                content.shelf.mute_mic(on);
+                Then::Stay
+            }),
+            ('\u{EF20}', say("Chụp ảnh", "Screenshot"), Some(false), |_, _| {
+                open("ms-screenclip:", |_| {});
+                Then::Leave
+            }),
+            ('\u{EF3C}', say("Lấy mã màu", "Pick color"), Some(false), |_, _| pick_colour()),
+        ];
+        let all: Vec<_> =
+            all.into_iter().filter_map(|(sign, name, on, turns)| Some((sign, name, on?, turns))).collect();
+        let wide = (R - L + GAP) / ACROSS as f32 - GAP;
+        let top = self.y;
+        for (n, (sign, name, on, turns)) in all.iter().copied().enumerate() {
+            let l = L + (n % ACROSS) as f32 * (wide + GAP);
+            let (t, r) = (top + (n / ACROSS) as f32 * (TALL + GAP), l + wide);
+            let (ink, bed) = if on { (DEEP, self.accent(0.92)) } else { (INK, FILL) };
+            let tile = self.put(("switch", sign), [l, t, r, t + TALL], block(13.0, bed));
+            tile.does(move |content| turns(content, !on));
+            if sign == '\u{EF3C}' {
+                tile.more(|content| content.enter(Room::Colours));
+            }
+            self.put(("switch sign", sign), [l, t + 6.0, r, t + 32.0], symbol(sign, 17.0, ink));
+            self.middle(("switch name", sign), [l + 1.0, t + 33.0, r - 1.0, t + 50.0], name, (11.0, 400, ink));
+        }
+        self.y = top + all.len().div_ceil(ACROSS) as f32 * (TALL + GAP) - GAP;
+    }
+
+    /// The charge, and the way to what is not here.
+    fn foot(&mut self) {
+        const STEP: f32 = 31.0;
+        type Does = fn(&mut Content) -> Then;
+        let all: [(char, Does); 4] = [
+            ('\u{E7E8}', Content::open_powers),
+            ('\u{E713}', |content| {
+                content.open_settings();
+                Then::Stay
+            }),
+            ('\u{E72E}', |_| turn_off(Power::Lock)),
+            ('\u{E9E9}', |_| {
+                press_windows(Some(VK_A));
+                Then::Close
+            }),
+        ];
+        let (t, b) = (self.y, self.y + 30.0);
+        for (n, (sign, does)) in all.into_iter().enumerate() {
+            let x = R - 9.0 - n as f32 * STEP;
+            let rect = [x - STEP / 2.0, t, x + STEP / 2.0, b];
+            self.put(("foot", sign), rect, Face::Area).does(does);
+            self.put(("foot sign", sign), rect, symbol(sign, 16.0, INK));
+        }
+        self.charge(R - 9.0 - 3.5 * STEP - 4.0, (t, b));
         self.y = b;
+    }
+
+    /// The battery, how full it is, and how long it lasts, up to `r`.
+    fn charge(&mut self, r: f32, (t, b): (f32, f32)) {
+        let Some(battery) = self.known.battery else { return };
+        self.put("battery sign", [L, t, L + 20.0, b], drawn(battery_sign(battery), INK));
+        let percent = format!("{}%", battery.percent);
+        let l = L + 28.0;
+        let end = l + (self.width)(&percent, 13.0, 600).ceil() + 1.0;
+        self.left("battery value", [l, t, end, b], percent, (13.0, 600, INK));
+        self.left("battery", [end + 8.0, t, r, b], battery_text(battery), (12.0, 400, SOFT));
     }
 
     pub fn music(&mut self, track: &Track) {
@@ -334,38 +430,137 @@ impl Sheet<'_> {
         }
     }
 
+    /// How long each app was used, and beside that how busy the computer is and who keeps it so.
     pub fn system(&mut self) {
-        let past = &self.known.readings;
-        let reading = past.list.back().copied().unwrap_or_default();
-        let gigabytes = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        let ram =
-            says!("{:.1} trong {:.1} GB", "{:.1} of {:.1} GB", gigabytes(reading.ram_used), gigabytes(reading.ram_all));
-        type Of = fn(&Reading) -> f32;
-        let all: [(Detail, &str, String, Of); 3] = [
-            (Detail::Processor, say("Bộ xử lý", "Processor"), String::new(), |r| r.cpu),
-            (Detail::Memory, say("Bộ nhớ", "Memory"), figures(ram), |r| r.ram),
-            (Detail::Graphics, say("Đồ họa", "Graphics"), String::new(), |r| r.gpu),
-        ];
+        /// How wide and how tall a card is, and what lies at the foot of the page.
+        const CARD: (f32, f32) = (196.0, 148.0);
+        const FOOT: f32 = 43.0;
         let top = self.y;
-        let draw = |sheet: &mut Self, (detail, name, more, of): (Detail, &str, String, Of)| {
-            let (t, b) = (sheet.y, sheet.y + 22.0);
-            sheet.left((detail, "name"), [L, t, L + 90.0, b], name, (13.0, 600, INK));
-            sheet.put((detail, "more"), [L + 90.0, t, R - 50.0, b], text(more, 12.0, 400, SOFT, 140.0, Align::Right));
-            sheet.right((detail, "now"), [R - 46.0, t, R, b], percent(of(&reading)), (13.0, 600, INK));
-            sheet.y = b + 6.0;
-            sheet.graph(detail, past.list.iter().map(of), past.count, 0.9);
-        };
-        let [processor, memory, graphics] = all;
-        draw(self, processor);
-        draw(self, memory);
-        self.beside(top, |sheet| {
-            draw(sheet, graphics);
-            sheet.battery();
-            sheet.button('\u{E9D9}', "Task Manager", |_| {
-                open("taskmgr.exe", |_| {});
-                Then::Close
-            });
+        self.usage();
+        if self.content.panels.room().0 < 3.0 * WIDE {
+            return self.beside(top, Self::narrow_system);
+        }
+        let known = self.known;
+        let past = &known.readings;
+        let now = past.list.back().copied().unwrap_or_default();
+        let gigabytes = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let cores = known.machine.cores;
+        let cores = if cores == 0 { String::new() } else { says!("{cores} nhân", "{cores} cores") };
+        let ram = figures(format!("{:.1} / {:.1} GB", gigabytes(now.ram_used), gigabytes(now.ram_all)));
+        type Of = fn(&Reading) -> f32;
+        let all: [(Detail, String, Of); 3] = [
+            (Detail::Processor, cores, |r| r.cpu),
+            (Detail::Memory, ram, |r| r.ram),
+            (Detail::Graphics, known.machine.card.clone(), |r| r.gpu),
+        ];
+        for (n, (detail, more, of)) in all.into_iter().enumerate() {
+            let l = WIDE + L + n as f32 * (CARD.0 + 10.0);
+            self.card([l, top, l + CARD.0, top + CARD.1], detail, more, of);
+        }
+        let (busy, below, used) = (&known.busy, top + CARD.1 + 16.0, self.y);
+        self.column(1, below, |sheet| sheet.loads(say("Ngốn CPU", "Using CPU"), &busy.cpu, |load| load.cpu));
+        let all = now.ram_all.max(1) as f32;
+        self.column(2, below, |sheet| {
+            sheet.loads(say("Ngốn RAM", "Using RAM"), &busy.ram, |load| load.ram as f32 / all);
         });
+        let line = (below + 32.0 + 4.0 * LOAD).max(used - FOOT) + 6.0;
+        self.put(("line", "end"), [WIDE + L, line, 2.0 * WIDE + R, line + 1.0], block(0.0, LINE));
+        self.column(1, line + 7.0, |sheet| {
+            let (t, b) = (sheet.y, sheet.y + 30.0);
+            sheet.charge(R, (t, b));
+            sheet.y = b;
+        });
+        self.column(2, line + 7.0, |sheet| {
+            let (t, b) = (sheet.y, sheet.y + 30.0);
+            sheet.task_manager((t, b));
+            sheet.y = b;
+        });
+        self.put("beside", [WIDE, top, WIDE + 1.0, self.y], block(0.0, LINE));
+    }
+
+    /// The way to the Task Manager, at the right. Returns where it begins.
+    fn task_manager(&mut self, (t, b): (f32, f32)) -> f32 {
+        let name = "Task Manager";
+        let l = R - (self.width)(name, 13.0, 400).ceil() - 1.0;
+        self.put("tasks", [l - 34.0, t, R + 8.0, b], Face::Area).does(|_| {
+            open("taskmgr.exe", |_| {});
+            Then::Close
+        });
+        self.put("tasks sign", [l - 26.0, t, l - 8.0, b], symbol('\u{E9D9}', 14.0, INK));
+        self.left("tasks name", [l, t, R, b], name, (13.0, 400, INK));
+        l - 34.0
+    }
+
+    /// The same in one column, for a screen that has no room for more.
+    fn narrow_system(&mut self) {
+        let (known, accent) = (self.known, self.accent(1.0));
+        let now = known.readings.list.back().copied().unwrap_or_default();
+        let gpu = match known.heat {
+            Heat::Celsius(celsius) => format!("{} · {}", percent(now.gpu), self.degrees(celsius)),
+            _ => percent(now.gpu),
+        };
+        let all = [
+            (Detail::Processor, percent(now.cpu), now.cpu),
+            (Detail::Memory, percent(now.ram), now.ram),
+            (Detail::Graphics, gpu, now.gpu),
+        ];
+        for (detail, says, level) in all {
+            self.gauge(detail, detail.name(), says, level, if level > 0.9 { HOT } else { accent });
+        }
+        self.y += 4.0;
+        let few = |loads| <[Load]>::get(loads, ..3).unwrap_or(loads);
+        self.loads(say("Ngốn CPU", "Using CPU"), few(&known.busy.cpu), |load| load.cpu);
+        self.y -= LOAD;
+        let all = now.ram_all.max(1) as f32;
+        self.loads(say("Ngốn RAM", "Using RAM"), few(&known.busy.ram), |load| load.ram as f32 / all);
+        self.y -= LOAD;
+        let (t, b) = (self.y, self.y + 30.0);
+        let l = self.task_manager((t, b));
+        self.charge(l - 8.0, (t, b));
+        self.y = b;
+    }
+
+    /// How much of one thing is in use: now as a ring, and over the last minute as columns.
+    fn card(&mut self, [l, t, r, b]: [f32; 4], detail: Detail, more: String, of: fn(&Reading) -> f32) {
+        const RING: f32 = 74.0;
+        const IN: f32 = 13.0;
+        const FULL: [f32; 4] = [0.984, 0.749, 0.141, 1.0];
+        const OVER: [f32; 4] = [0.973, 0.443, 0.443, 1.0];
+        let (known, past) = (self.known, &self.known.readings);
+        // What looks the same is no new frame.
+        let level = (past.list.back().map_or(0.0, of).clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        let colour = match level {
+            0.9.. => OVER,
+            0.7.. => FULL,
+            _ => self.accent(1.0),
+        };
+        self.put((detail, "card"), [l, t, r, b], block(16.0, FILL));
+        let ring = [l + IN, t + IN, l + IN + RING, t + IN + RING];
+        self.put((detail, "ring"), ring, Face::Ring { level, colour, thick: 7.0 });
+        self.middle((detail, "now"), ring, percent(level), (15.0, 600, INK));
+        let heat = known.heat;
+        let warmth = match heat {
+            _ if detail != Detail::Graphics => None,
+            Heat::Celsius(celsius) => Some(self.degrees(celsius)),
+            Heat::Rests => Some(say("Đang nghỉ", "Asleep").into()),
+            Heat::Unknown => None,
+        };
+        let (l_text, r_text) = (ring[2] + 11.0, r - 6.0);
+        let mut y = (ring[1] + ring[3]) / 2.0 - if warmth.is_some() { 30.0 } else { 20.0 };
+        self.left((detail, "name"), [l_text, y, r_text, y + 21.0], detail.name(), (15.0, 600, INK));
+        y += 21.0;
+        self.left((detail, "more"), [l_text, y, r_text, y + 19.0], more, (12.0, 400, SOFT));
+        if let Some(warmth) = warmth {
+            let ink = if matches!(heat, Heat::Celsius(celsius) if celsius >= TOO_WARM) { HOT } else { INK };
+            self.put(
+                (detail, "warm sign"),
+                [l_text - 2.0, y + 20.0, l_text + 14.0, y + 40.0],
+                symbol('\u{E9CA}', 13.0, ink),
+            );
+            self.left((detail, "warm"), [l_text + 18.0, y + 20.0, r_text, y + 40.0], warmth, (13.0, 600, ink));
+        }
+        let place = [l + IN, ring[3] + 12.0, r - IN, b - IN];
+        self.bars(detail, place, past.list.iter().map(of), past.count, 0.9);
     }
 
     pub fn weather(&mut self) {

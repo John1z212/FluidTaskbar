@@ -8,6 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::renew::renew;
 use dock_core::{
     config::Config,
     retry::{WITHIN, may_restart},
@@ -15,12 +16,13 @@ use dock_core::{
 };
 use dock_system::{
     explorer::Bars,
-    guard::{self, LAUNCH, RESTORE, WATCH},
+    guard::{self, LAUNCH, RENEW, RESTORE, WATCH},
     home::{data_dir, taskbar_backup},
     log, swipe,
     taskbar::{Taskbar, Trouble},
     thumbnails, toasts,
 };
+
 use windows::{
     Win32::{
         Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
@@ -69,7 +71,8 @@ pub fn run(args: &[String]) -> Option<bool> {
             }
             true
         }
-        (Some(LAUNCH | WATCH), ..) => false,
+        (Some(RENEW), Some(pid), Some(_)) => renew(pid as u32, &args[3..]),
+        (Some(LAUNCH | WATCH | RENEW), ..) => false,
         _ => return None,
     })
 }
@@ -112,8 +115,8 @@ fn start_again(args: &[String]) {
         false
     });
     if again {
-        match guard::spawn_dock(args) {
-            Ok(()) => log!("guard: the dock died, starting it again"),
+        match std::env::current_exe().and_then(|exe| guard::spawn_dock(&exe, args)) {
+            Ok(_) => log!("guard: the dock died, starting it again"),
             Err(e) => log!("guard: the dock could not be started again: {e}"),
         }
         return;
@@ -123,10 +126,10 @@ fn start_again(args: &[String]) {
     speak(data_dir().map(|dir| Config::load(&dir.join("config.json")).speech).unwrap_or_default());
     let text = say(
         w!(
-            "Dock đã tự tắt nhiều lần liền nên taskbar của Windows được giữ lại.\n\nMở lại FluidTaskbar để thử. Lý do nằm trong data\\dock.log."
+            "Dock đã tự tắt nhiều lần liền nên taskbar của Windows được giữ lại.\n\nMở lại FluidTaskbar để thử. Lý do nằm trong FluidTaskbar.log."
         ),
         w!(
-            "The dock closed by itself several times in a row, so the Windows taskbar stays.\n\nOpen FluidTaskbar to try again. The reason is in data\\dock.log."
+            "The dock closed by itself several times in a row, so the Windows taskbar stays.\n\nOpen FluidTaskbar to try again. The reason is in FluidTaskbar.log."
         ),
     );
     // SAFETY: Static texts and no owner. The guard of the next dock needs the keys while this
@@ -158,7 +161,11 @@ fn watch(pid: u32, dock: HWND, revive: bool) -> Result<End> {
             if MsgWaitForMultipleObjects(Some(&[*process]), false, CHECK_MS, QS_ALLINPUT) == WAIT_OBJECT_0 {
                 let mut code = 0;
                 GetExitCodeProcess(*process, &mut code)?;
-                return Ok(if matches!(code, 0 | ENDED_BY_WINDOWS) { End::Wanted } else { End::Died });
+                let wanted = matches!(code, 0 | ENDED_BY_WINDOWS);
+                if !wanted {
+                    log!("guard: the dock ended with {code:#x}");
+                }
+                return Ok(if wanted { End::Wanted } else { End::Died });
             }
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {

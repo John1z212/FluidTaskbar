@@ -15,7 +15,6 @@ use dock_core::{
     claude::{Ledger, tokens_text},
     clips::Clips,
     clock::{Countdown, Pomodoro, Stopwatch, clock_text, day_at, hour_text, passed_text, weekday_short, when_text},
-    colour::hex_text,
     dates::{date_of, weekday},
     desk::{Desk, size_text},
     geometry::HEIGHT,
@@ -28,7 +27,7 @@ use dock_core::{
     speech::{english, say},
     tray::{Entry, Key},
     typing::{Method, Typing, method},
-    usage::{Usage, span_text},
+    usage::Usage,
     waves::COLUMNS,
     weather::{Sky, Weather, degrees},
     widgets::{Detail, Widget, Widgets},
@@ -41,10 +40,10 @@ use dock_system::{
     language::{Language, Tongue},
     links::{Links, Net},
     lyrics::Found,
-    meters::{Battery, Heat, Reading},
+    meters::{Battery, Heat, Machine, Reading},
     music::{Cover, Track},
     plugged::Plugged,
-    power::Power,
+    power::{Mode, Power},
     sound::Mix,
     stock::Disk,
     wifi::Around,
@@ -179,7 +178,12 @@ pub struct Known {
     pub sums: Vec<Kept<(String, f64)>>,
     pub busy: Busy,
     pub heat: Heat,
-    pub heats: Past<f32>,
+    /// How many cores the processor has, and what the graphics card is called.
+    pub machine: Machine,
+    /// What the computer cares for most, and whether its screen is warm for the night. `None`
+    /// where Windows has nothing of the kind.
+    pub mode: Option<Mode>,
+    pub warm: Option<bool>,
     pub clips: Clips,
     /// The programs in the background, in the order they came, and the icons of those that
     /// were read.
@@ -235,6 +239,19 @@ impl Known {
     pub fn method(&self) -> Option<(&'static Method, Typing)> {
         let tongue = self.tongue?;
         Some((method(tongue.layout)?, tongue.typing?))
+    }
+
+    /// Whether there is a radio, and if so whether all of them are silent.
+    pub fn flies(&self) -> Option<bool> {
+        let radios = [self.links.wifi, self.links.bluetooth];
+        radios.iter().flatten().next().map(|_| !radios.contains(&Some(true)))
+    }
+
+    /// Turns the computer off so many minutes later than it would be, or not at all.
+    pub fn put_off(&mut self, minutes: Option<u32>) {
+        let from = self.off.map_or(self.now, |(at, _)| at);
+        self.off = minutes.map(|minutes| (from + f64::from(minutes) * 60.0, false));
+        self.rings.retain(|widget| *widget != Widget::Power);
     }
 
     pub fn today(&self) -> i64 {
@@ -481,11 +498,6 @@ pub fn glance(widget: Widget, known: &Known) -> Option<Glance> {
             let says = first.map_or(String::new(), |disk| says!("{} trống", "{} free", size_text(disk.free as f64)));
             plain('\u{EDA2}', &says).calls(first.is_some_and(is_almost_full))
         }
-        Widget::Sound => plain('\u{E9E9}', &count(known.mix.voices.len(), "app", say("Yên lặng", "Quiet"))),
-        Widget::Mic if known.mix.mic? => plain('\u{EC54}', say("Đã tắt", "Muted")).calls(true),
-        Widget::Mic => plain('\u{E720}', say("Đang bật", "On")),
-        Widget::Theme if known.dark => plain('\u{E708}', say("Tối", "Dark")),
-        Widget::Theme => plain('\u{E706}', say("Sáng", "Light")),
         Widget::Language => {
             let mode = known.method().and_then(|(method, now)| method.mode(now));
             // As in the taskbar: with one keyboard there is nothing to tell.
@@ -520,10 +532,6 @@ pub fn glance(widget: Widget, known: &Known) -> Option<Glance> {
             let n = things.files.len();
             plain('\u{E8B7}', &count(n, "file", say("Trống", "Empty"))).aloud(n > 0)
         }
-        Widget::Awake => {
-            let says = if known.awake { say("Đang thức", "Staying awake") } else { say("Đang tắt", "Off") };
-            plain('\u{EC32}', says).aloud(known.awake).on(known.awake)
-        }
         Widget::Power => match known.off {
             Some((at, _)) if known.ends() => plain('\u{E7E8}', &clock_text(at - now)).aloud(true).calls(true),
             Some((at, _)) => {
@@ -531,7 +539,6 @@ pub fn glance(widget: Widget, known: &Known) -> Option<Glance> {
             }
             None => plain('\u{E7E8}', say("Khóa, tắt", "Shut down")),
         },
-        Widget::Shot => plain('\u{EF20}', say("Chọn vùng", "Pick an area")),
         Widget::Title if known.title.is_empty() => plain('\u{E737}', "Desktop"),
         Widget::Title => plain('\u{E737}', &known.title).aloud(true),
         Widget::Stopwatch => {
@@ -555,18 +562,8 @@ pub fn glance(widget: Widget, known: &Known) -> Option<Glance> {
                 None => plain('\u{EA8F}', say("Thêm nhắc", "Add one")),
             }
         }
-        Widget::Busy => match known.busy.cpu.first() {
-            Some(load) => plain('\u{E9D9}', &format!("{} {}", percent(load.cpu), load.name)).calls(load.cpu > 0.5),
-            None => plain('\u{E9D9}', say("Đang đo", "Measuring")),
-        },
-        Widget::Heat => match known.heat {
-            Heat::Celsius(warm) => plain('\u{E9CA}', &format!("{}°", warm.round())).aloud(true).calls(warm >= TOO_WARM),
-            Heat::Rests => plain('\u{E9CA}', say("Đang nghỉ", "Asleep")),
-            Heat::Unknown => plain('\u{E9CA}', say("Không rõ", "Unknown")),
-        },
         Widget::Clips => plain('\u{F0E3}', &count(known.clips.list().len(), say("mẩu", "clip"), say("Trống", "Empty"))),
         Widget::Recent => plain('\u{E81C}', say("Mở lại", "Open again")),
-        Widget::Usage => plain('\u{E9D2}', &span_text(known.usage.total(known.today()))),
         Widget::InUse => {
             let InUse { camera, mic } = &known.in_use;
             match (camera.first(), mic.first()) {
@@ -600,10 +597,6 @@ pub fn glance(widget: Widget, known: &Known) -> Option<Glance> {
         Widget::Claude => {
             let used = known.claude.as_ref().map(|used| tokens_text(used.day(known.today()).wrote));
             plain('\u{E99A}', used.as_deref().unwrap_or(say("Đang đọc", "Reading")))
-        }
-        Widget::Colour => {
-            let last = things.colours.first().map(|last| hex_text(**last));
-            plain('\u{EF3C}', last.as_deref().unwrap_or(say("Lấy màu", "Pick a color")))
         }
     })
 }
@@ -907,12 +900,12 @@ pub fn page_of(widget: Widget, content: &Content, width: Width, over: ItemKey) -
             Room::Wifi => sheet.networks(),
             Room::Bluetooth => sheet.friends(),
             Room::Sound => sheet.sound_room(),
+            Room::Colours => sheet.colours(),
         },
         Weather if content.shelf.finds => sheet.find(),
         Weather => sheet.weather(),
         Net => sheet.net(),
         Disks => sheet.disks(),
-        Sound => sheet.sound(),
         Language => sheet.languages(),
         Bin => sheet.bin(),
         Timer => sheet.timer(),
@@ -926,11 +919,8 @@ pub fn page_of(widget: Widget, content: &Content, width: Width, over: ItemKey) -
         Calc => sheet.calc(),
         Days => sheet.day_count(),
         Reminders => sheet.reminders(),
-        Busy => sheet.busy(),
-        Heat => sheet.heat(),
         Clips => sheet.clips(),
         Recent => sheet.recent(),
-        Usage => sheet.usage(),
         InUse => sheet.in_use(),
         Devices => sheet.devices(),
         Cities => sheet.cities(),
@@ -939,8 +929,7 @@ pub fn page_of(widget: Widget, content: &Content, width: Width, over: ItemKey) -
         Rates => sheet.rates(),
         Coins => sheet.coins(),
         Claude => sheet.claude(),
-        Colour => sheet.colours(),
-        Mic | Theme | Desktop | Awake | Shot => return None,
+        Desktop => return None,
     }
     let room = if widget == Quick { content.shelf.room } else { Room::All };
     Some(sheet.done(over, id(("page", widget, room))))

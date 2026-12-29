@@ -5,7 +5,10 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     mem::size_of,
-    sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed},
+    sync::{
+        LazyLock,
+        atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed},
+    },
     thread,
     time::Duration,
 };
@@ -25,7 +28,10 @@ use windows::{
             PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_AppUserModel_RelaunchDisplayNameResource,
             PKEY_AppUserModel_RelaunchIconResource,
         },
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Input::KeyboardAndMouse::GetDoubleClickTime,
@@ -37,12 +43,13 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, PWSTR, Result, interface, w},
+    core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, PWSTR, Result, interface, s, w},
 };
 
 use crate::{
     log,
     programs::{Program, name_of, program, take},
+    toasts::class_of,
 };
 
 // Not in the `windows` crate: the plain codes with the "high bit" set.
@@ -101,8 +108,39 @@ pub fn process_of(id: WindowId) -> u32 {
     pid
 }
 
+/// The window of a program that hangs, if `id` is what Windows shows and moves in its place. The
+/// taskbar asks this too; it is not documented, so a Windows without it only knows `id`.
+fn behind(id: WindowId) -> WindowId {
+    type Behind = unsafe extern "system" fn(HWND) -> HWND;
+    static ASK: LazyLock<Option<Behind>> = LazyLock::new(|| {
+        // SAFETY: The function has had this name and these arguments since Windows Vista.
+        unsafe {
+            let ask = GetProcAddress(GetModuleHandleW(w!("user32.dll")).ok()?, s!("HungWindowFromGhostWindow"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Behind>(ask))
+        }
+    });
+    if class_of(hwnd(id)) != "Ghost" {
+        return id;
+    }
+    // SAFETY: A plain question, which gives nothing for any other window.
+    ASK.map(|ask| unsafe { ask(hwnd(id)) }.0 as WindowId).filter(|real| *real != 0).unwrap_or(id)
+}
+
+/// Each window with the one it stands for, without those that Windows has put another one in
+/// place of. Both can be seen, as far as Windows tells.
+fn once_each(
+    shown: impl Iterator<Item = WindowId>,
+    behind: impl Fn(WindowId) -> WindowId,
+) -> Vec<(WindowId, WindowId)> {
+    let mut all: Vec<_> = shown.map(|id| (id, behind(id))).collect();
+    let replaced: Vec<_> = all.iter().filter(|(id, real)| id != real).map(|(_, real)| *real).collect();
+    all.retain(|(id, _)| !replaced.contains(id));
+    all
+}
+
 /// The program that a window belongs to. Apps of the Store stand in a frame of Windows.
 pub fn owner_of(id: WindowId) -> u32 {
+    let id = behind(id);
     let frame = process_of(id);
     // SAFETY: Plain lookup.
     let inside = unsafe { FindWindowExW(Some(hwnd(id)), None, w!("Windows.UI.Core.CoreWindow"), None) };
@@ -223,12 +261,13 @@ impl WindowReader {
     /// `everywhere`. The calling thread needs COM. Never waits for another program.
     pub fn list(&mut self, everywhere: bool) -> Vec<Window> {
         let shown = |id: &WindowId| is_shown(*id) || everywhere && belongs(*id) && self.is_elsewhere(*id);
-        let shown = all().into_iter().filter(shown).map(|id| (id, process_of(id)));
-        let shown: Vec<_> = shown.filter(|(_, pid)| *pid != std::process::id()).collect();
-        let windows = shown.iter().map(|(id, pid)| self.read(*id, *pid)).collect();
+        let shown = once_each(all().into_iter().filter(shown), behind);
+        let shown = shown.into_iter().map(|(id, real)| (id, (real, process_of(real))));
+        let shown: Vec<_> = shown.filter(|(_, (_, pid))| *pid != std::process::id()).collect();
+        let windows = shown.iter().map(|(id, (real, pid))| self.read(*id, *real, *pid)).collect();
         // The numbers of processes and windows are used again.
-        self.programs.retain(|pid, _| shown.iter().any(|(_, known)| known == pid));
-        self.known_as.retain(|key, _| shown.contains(key));
+        self.programs.retain(|pid, _| shown.iter().any(|(_, (_, known))| known == pid));
+        self.known_as.retain(|key, _| shown.iter().any(|(_, known)| known == key));
         windows
     }
 
@@ -246,10 +285,11 @@ impl WindowReader {
         }
     }
 
-    fn read(&mut self, id: WindowId, pid: u32) -> Window {
+    /// `real`: see `behind`.
+    fn read(&mut self, id: WindowId, real: WindowId, pid: u32) -> Window {
         let program = self.programs.entry(pid).or_insert_with(|| program(pid));
         // SAFETY: Plain calls; a window that is gone only makes them fail.
-        let about = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd(id)) }.ok();
+        let about = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd(real)) }.ok();
         let told = |what| {
             // SAFETY: As above.
             let value = unsafe { about.as_ref()?.GetValue(what) }.ok()?.to_string();
@@ -264,10 +304,10 @@ impl WindowReader {
         // Some name a text in a file instead.
         let called = more(&PKEY_AppUserModel_RelaunchDisplayNameResource).filter(|name| !name.starts_with('@'));
         let app_id = own.or_else(|| program.app_id.clone());
-        let ask = || self.resolver.get_or_init(resolver).as_ref().and_then(|resolver| known_as(resolver, id));
+        let ask = || self.resolver.get_or_init(resolver).as_ref().and_then(|resolver| known_as(resolver, real));
         let known_as = match app_id {
             Some(_) => None,
-            None => self.known_as.entry((id, pid)).or_insert_with(ask).clone(),
+            None => self.known_as.entry((real, pid)).or_insert_with(ask).clone(),
         };
         let named = app_id.as_ref().unwrap_or(&program.exe).clone();
         let name = self.names.entry(named).or_insert_with(|| name_of(app_id.as_deref(), &program.exe)).clone();
@@ -681,6 +721,17 @@ mod tests {
         // SAFETY: The window is ours.
         let _ = unsafe { DestroyWindow(hwnd) };
         assert_eq!(found.as_deref(), Some("Dock.Test.Known"));
+    }
+
+    #[test]
+    fn a_program_that_hangs_has_one_window() {
+        // 7 stands in for 3.
+        let shown = once_each([7, 2, 3, 4].into_iter(), |id| if id == 7 { 3 } else { id });
+        assert_eq!(shown, [(7, 3), (2, 2), (4, 4)]);
+        let hwnd = window();
+        assert_eq!(behind(hwnd.0 as WindowId), hwnd.0 as WindowId);
+        // SAFETY: The window is ours.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     #[test]

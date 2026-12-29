@@ -129,8 +129,8 @@ pub struct Bubble {
     /// The number of the card that is pushed aside, where the button went down, and whether it
     /// has begun to move.
     swiped: Option<(u32, f32, bool)>,
-    /// A file the button went down on, and where.
-    carried: Option<(PathBuf, (f32, f32))>,
+    /// Files the button went down on, and where.
+    carried: Option<(Vec<PathBuf>, (f32, f32))>,
     /// The slider that is dragged, and how far along and down it is, from 0 to 1.
     sliding: Option<(PartId, [f32; 2])>,
     pointer: Option<(f32, f32)>,
@@ -716,14 +716,14 @@ impl Bubble {
         self.sliding.take().and_then(|(id, along)| self.sets(id, along, true))
     }
 
-    /// The file the user has begun to carry away.
-    pub fn take_carried(&mut self) -> Option<PathBuf> {
+    /// The files the user has begun to carry away.
+    pub fn take_carried(&mut self) -> Option<Vec<PathBuf>> {
         let ((x, y), (_, from)) = (self.pointer?, self.carried.as_ref()?);
         if (x - from.0).hypot(y - from.1) <= SHAKE {
             return None;
         }
         self.pressed = None;
-        self.carried.take().map(|(file, _)| file)
+        self.carried.take().map(|(files, _)| files)
     }
 
     /// The block of the dock that is dragged, and where its middle is on the page, scrolled
@@ -816,7 +816,7 @@ impl Bubble {
             self.sliding = self.way(id, at).map(|along| (id, along));
             return self.slid();
         }
-        let carried = part.carries.clone().filter(|_| !right).map(|file| (file, at));
+        let carried = part.carries.clone().filter(|_| !right).map(|files| (files, at));
         let (half, [l, t, r, b]) = (self.half(), part.rect);
         let middle = ((l + r) / 2.0 - half.0, (t + b) / 2.0 - half.1);
         let held = part.drag.clone().filter(|_| !right);

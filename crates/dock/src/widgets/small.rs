@@ -14,6 +14,7 @@ use dock_core::{
 use dock_render::Align;
 use dock_system::{
     actions::{open, show_in_folder},
+    files::take_files,
     power::Power,
     stock::Disk,
 };
@@ -21,7 +22,7 @@ use dock_system::{
 use super::{
     HOT, days_text, is_almost_full,
     large::NOTCH,
-    sheet::{Knob, L, R, Sheet, WIDE},
+    sheet::{Knob, L, R, ROW, Sheet, WIDE},
     speed, volume_signs,
 };
 use crate::{
@@ -391,7 +392,7 @@ impl Sheet<'_> {
                 let (t, b, which) = (sheet.y, sheet.y + 44.0, file.id);
                 let (key, gone) = (("file", which), sheet.known.missing.contains(file));
                 let row = sheet.put((key, "row"), [L - 8.0, t, R - 26.0, b], Face::Area);
-                row.carries = Some(file.it.clone());
+                row.carries = Some(vec![file.it.clone()]);
                 let (opens, shows) = (file.it.clone(), file.it.clone());
                 row.more(move |_| {
                     show_in_folder(&shows.to_string_lossy());
@@ -421,6 +422,31 @@ impl Sheet<'_> {
                 sheet.y = b;
             }
         });
+        self.line("end");
+        if files.len() > 1 {
+            // One row for them all.
+            let (key, all) = ("all files", self.content.files_at_hand());
+            let (t, b, copies) = (self.y, self.y + ROW, all.clone());
+            let name = says!("Cả {} file: kéo ra, hoặc bấm để chép", "All {}: drag out, or click to copy", all.len());
+            let row = self.area(key, ROW, move |content| {
+                take_files(copies.clone(), false);
+                content.touch().copied = Some(id(key));
+                Then::Stay
+            });
+            row.carries = Some(all);
+            self.put((key, "sign"), [L, t, L + 20.0, b], symbol('\u{E8C8}', 14.0, INK));
+            self.left((key, "name"), [L + 32.0, t, R - 20.0, b], name, (13.0, 400, INK));
+            self.copied(key, (t, b));
+            self.y = b;
+        }
+        self.button('\u{E74D}', say("Xóa hết", "Clear all"), |content| {
+            content.change(|desk| desk.files.clear());
+            Then::Stay
+        });
+        self.small_print(
+            say("Nhấc File tạm khỏi dock để mang đi hết.", "Lift the shelf off the dock to take all of them."),
+            SOFT,
+        );
     }
 
     pub fn power(&mut self) {
@@ -449,11 +475,7 @@ impl Sheet<'_> {
             }
         }
         self.line("later");
-        let turn_off = |content: &mut Content, minutes: Option<u32>| {
-            let known = content.touch();
-            let from = known.off.map_or(known.now, |(at, _)| at);
-            known.off = minutes.map(|minutes| (from + f64::from(minutes) * 60.0, false));
-        };
+        let put_off = |content: &mut Content, minutes| content.touch().put_off(minutes);
         let Some((at, _)) = known.off else {
             self.small_print(say("Tự tắt máy sau", "Shut down after"), SOFT);
             let all = [
@@ -462,7 +484,7 @@ impl Sheet<'_> {
                 (say("2 giờ", "2 hours"), 120),
                 (say("4 giờ", "4 hours"), 240),
             ];
-            self.tiles(&all.map(|(name, minutes)| (name, Some(minutes))), turn_off);
+            self.tiles(&all.map(|(name, minutes)| (name, Some(minutes))), put_off);
             return;
         };
         let words = says!("Máy sẽ tắt lúc {}", "The PC will shut down at {}", hour_text(at, known.east));
@@ -471,7 +493,7 @@ impl Sheet<'_> {
         self.small_print(say("Trước đó 1 phút dock sẽ nhắc bạn.", "The dock will remind you 1 minute before."), SOFT);
         self.tiles(
             &[(say("Lùi 30 phút", "30 min later"), Some(30)), (say("Bỏ hẹn giờ", "Cancel timer"), None)],
-            turn_off,
+            put_off,
         );
     }
 

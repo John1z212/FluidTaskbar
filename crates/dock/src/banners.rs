@@ -9,14 +9,15 @@ use std::{
 
 use dock_core::{
     apps::AppKey,
-    notes::Note,
+    notes::{Action, Note},
     options::Toggle,
     row::ItemKey,
-    toasts::{Press, Toast},
+    toasts::{Button, Press, Toast},
 };
 use dock_render::Align;
 use dock_system::{
     actions::{let_others_front, open},
+    activate::can,
     notifications::Fresh,
     toasts::{Toasts, usual_time},
 };
@@ -32,6 +33,8 @@ use crate::{
 
 /// So many are seen at once.
 const MOST: usize = 3;
+/// Some ask for more time than the user has chosen, and get this from Windows.
+const LONGER: Duration = Duration::from_secs(25);
 /// How long one stays at least once the pointer has left it.
 const AFTER: Duration = Duration::from_millis(2500);
 /// What nobody has seen for so long, as another panel is open, only goes on the list.
@@ -50,6 +53,14 @@ struct Banner {
     came: Instant,
     /// `None` until it shows, and for what stays.
     until: Option<Instant>,
+    /// Its app wants it to stay longer.
+    long: bool,
+}
+
+impl Banner {
+    fn new(toast: Toast, came: Instant) -> Self {
+        Self { toast, came, until: None, long: false }
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +92,29 @@ impl Banners {
 /// Whether Windows brings here what was shown from its list already.
 fn is_same(toast: &Toast, note: &Note) -> bool {
     toast.exe.is_empty() && toast.app == note.app && toast.title == note.title && toast.text.starts_with(&note.text)
+}
+
+/// One from the list of Windows as Windows would show it.
+fn toast_of(note: &Note) -> Toast {
+    let ways = &note.ways;
+    // What is typed stands before the button that sends it.
+    let sends = ways.buttons.iter().position(|button| button.sends).unwrap_or(0);
+    let button =
+        |(n, one): (usize, &Action)| Button { part: 2 * n + 2, name: one.name.clone(), on: can(&one.act, ways) };
+    let buttons: Vec<Button> = ways.buttons.iter().enumerate().map(button).collect();
+    let answers = buttons.get(sends).is_some_and(|button| button.on);
+    Toast {
+        // Far from the numbers that count the messages of apps.
+        key: u64::MAX - u64::from(note.id),
+        app: note.app.clone(),
+        title: note.title.clone(),
+        text: note.text.clone(),
+        urgent: ways.urgent,
+        field: ways.field.as_ref().filter(|_| answers).map(|(_, hint)| (2 * sends + 1, hint.clone())),
+        buttons,
+        note: Some(note.id),
+        ..Toast::default()
+    }
 }
 
 /// Which of those that are there now a click on `toast` is for: itself, or for an earlier message
@@ -131,17 +165,22 @@ impl Content {
             !toast.exe.is_empty() && *left < MOST - 1 && toasts.iter().any(|now| now.exe == toast.exe)
         });
         for toast in toasts {
+            // Another message of an app may come in place of the one before.
+            let other =
+                |known: &Toast| !toast.exe.is_empty() && (&known.title, &known.text) != (&toast.title, &toast.text);
+            gone.retain(|key, (known, _)| *key != toast.key || !other(known));
             if gone.contains_key(&toast.key) {
                 continue;
             }
             match list.iter_mut().find(|known| known.toast.key == toast.key) {
+                Some(known) if other(&known.toast) => *known = Banner::new(toast, now),
                 Some(known) => known.toast = toast,
                 None if let Some(at) = told.iter().position(|(note, _)| is_same(&toast, note)) => {
                     told.remove(at);
                     watch.iter().for_each(|watch| watch.press(toast.key, Press::Away));
                     gone.insert(toast.key, (toast, now));
                 }
-                None => list.push(Banner { toast, came: now, until: None }),
+                None => list.push(Banner::new(toast, now)),
             }
         }
         let answers = self.panels.answers.filter(|key| self.banners.get(*key).is_some());
@@ -154,21 +193,25 @@ impl Content {
             return;
         }
         let Banners { list, told, stuck, .. } = &mut self.banners;
-        for one in fresh.iter().filter(|one| one.unshown || *stuck) {
+        for one in fresh {
             let Some(note) = self.inbox.notes.get(one.id) else { continue };
+            if !one.unshown && !*stuck {
+                // It is there already. Only here it says for how long.
+                if let Some(banner) = list.iter_mut().find(|banner| note.ways.long && is_same(&banner.toast, note)) {
+                    (banner.long, banner.until) = (true, None);
+                }
+                continue;
+            }
             if !one.unshown {
                 told.push((note.clone(), now));
             }
             // Only the latest, or many in a row would go on for minutes.
-            let mut others = list.iter().enumerate().filter(|(_, banner)| banner.toast.note.is_some());
+            let mut others =
+                list.iter().enumerate().filter(|(_, banner)| banner.toast.note.is_some() && !banner.toast.urgent);
             if let (Some((oldest, _)), true) = (others.next(), others.count() + 1 >= MOST) {
                 list.remove(oldest);
             }
-            let (app, title, text) = (note.app.clone(), note.title.clone(), note.text.clone());
-            // Far from the numbers that count the messages of apps.
-            let key = u64::MAX - u64::from(one.id);
-            let toast = Toast { key, app, title, text, note: Some(one.id), ..Toast::default() };
-            list.push(Banner { toast, came: now, until: None });
+            list.push(Banner { long: note.ways.long, ..Banner::new(toast_of(note), now) });
         }
     }
 
@@ -187,7 +230,8 @@ impl Content {
         let mut at = |then: Instant| next = Some(next.map_or(then, |next: Instant| next.min(then)));
         for (n, banner) in self.banners.list.iter_mut().enumerate() {
             if shows && n < MOST {
-                let until = banner.until.get_or_insert_with(|| now + usual_time());
+                let stays = if banner.long { usual_time().max(LONGER) } else { usual_time() };
+                let until = banner.until.get_or_insert(now + stays);
                 if busy {
                     *until = (*until).max(now + AFTER);
                 }
@@ -209,7 +253,7 @@ impl Content {
             }
             if toast.urgent {
                 // Better once more than an alarm that nobody can end.
-                list.push(Banner { toast: toast.clone(), came: now, until: None });
+                list.push(Banner::new(toast.clone(), now));
                 return false;
             }
             *since = now;
@@ -231,10 +275,15 @@ impl Content {
         let Some(at) = list.iter().position(|banner| banner.toast.key == key) else { return };
         let toast = list.remove(at).toast;
         if let Some(id) = toast.note {
-            // It stays on the list unless it was opened.
-            if what != Press::Away {
-                let_others_front();
-                self.open_note(id);
+            if self.panels.answers == Some(key) {
+                self.panels.answers = None;
+            }
+            match what {
+                Press::Body => _ = self.open_note(id),
+                Press::Button(n, typed) => _ = self.act_on_note(id, Some(n), typed),
+                // An alarm is over then. All others stay on the list unless they were opened.
+                Press::Away if toast.urgent => self.drop_note(id),
+                Press::Away => {}
             }
             return;
         }
@@ -375,7 +424,7 @@ fn send_of(toast: &Toast) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use dock_core::toasts::Button;
+    use dock_core::notes::{Act, Ways};
 
     use super::*;
     use crate::panels::tests::{content, says, write};
@@ -399,7 +448,7 @@ mod tests {
 
     fn note(id: u32, title: &str) -> Note {
         let (app, title, text) = ("Chat".into(), title.into(), "Tonight?".into());
-        Note { id, app, app_id: "Chat!1".into(), title, text, at: std::time::SystemTime::now() }
+        Note { id, app, app_id: "Chat!1".into(), title, text, at: std::time::SystemTime::now(), ways: Ways::default() }
     }
 
     #[test]
@@ -407,7 +456,7 @@ mod tests {
         let (mut content, now) = (content().0, Instant::now());
         content.config.options[Toggle::Banners] = true;
         let shown = |content: &Content| content.banners.list.iter().map(|one| one.toast.note).collect::<Vec<_>>();
-        let fresh = |id, unshown| Fresh { id, unshown };
+        let fresh = |id, unshown| Fresh { id, unshown, urgent: false };
         content.take_notes(Some((1..=6).map(|id| note(id, &format!("Friend {id}"))).collect()));
         // Windows shows it itself.
         content.show_notes(&[fresh(1, false)], now);
@@ -435,12 +484,60 @@ mod tests {
     }
 
     #[test]
+    fn one_from_the_list_has_its_buttons_its_time_and_a_place_to_answer() {
+        let (mut content, now) = (content().0, Instant::now());
+        content.config.options[Toggle::Banners] = true;
+        let button = |name: &str, act, sends| Action { name: name.into(), act, sends };
+        let tell = |what: &str| Act::Tell(what.into());
+        let ways = Ways {
+            buttons: vec![button("Mở", tell("open"), false), button("Gửi", tell("send"), true)],
+            field: Some(("answer".into(), "Trả lời".into())),
+            long: true,
+            teller: Some(7),
+            ..Ways::default()
+        };
+        let toast = toast_of(&Note { ways: ways.clone(), ..note(1, "Mai") });
+        assert_eq!((send_of(&toast), toast.buttons.iter().all(|button| button.on)), (Some(1), true));
+        // Nobody to tell: both buttons are grey, and no place to type for nothing.
+        let toast = toast_of(&Note { ways: Ways { teller: None, ..ways.clone() }, ..note(1, "Mai") });
+        assert!(toast.field.is_none() && toast.buttons.iter().all(|button| !button.on));
+        // It stays longer, and an alarm until it is put away, with which it is over.
+        let alarm = Note { ways: Ways { urgent: true, ..ways.clone() }, ..note(2, "7:00") };
+        content.take_notes(Some(vec![Note { ways, ..note(1, "Mai") }, alarm]));
+        let fresh = |id, urgent| Fresh { id, unshown: true, urgent };
+        content.show_notes(&[fresh(1, false), fresh(2, true)], now);
+        content.panels.open = Some(Panel::Banner);
+        assert_eq!(content.mind_banners(now, false), Some(now + LONGER));
+        content.mind_banners(now + LONGER, false);
+        assert_eq!(content.banners.list.iter().map(|one| one.toast.note).collect::<Vec<_>>(), [Some(2)]);
+        content.press_banner(u64::MAX - 2, Press::Away);
+        assert!(!content.banners.any() && content.inbox.notes.get(2).is_none() && content.inbox.notes.get(1).is_some());
+    }
+
+    #[test]
+    fn what_was_old_after_all_makes_room_for_the_new_one() {
+        let (mut content, now) = (content().0, Instant::now());
+        let says = |text: &str| Toast { exe: r"C:\Zalo.exe".into(), text: text.into(), ..toast(1, false) };
+        let shown =
+            |content: &Content| content.banners.list.iter().map(|one| one.toast.text.clone()).collect::<Vec<_>>();
+        content.take_toasts(vec![says("cũ")], now);
+        content.take_toasts(vec![says("mới")], now);
+        assert_eq!(shown(&content), ["mới"]);
+        // The user has put the old one away by then: the new one comes all the same.
+        content.press_banner(1, Press::Away);
+        content.take_toasts(vec![says("mới")], now);
+        assert_eq!(shown(&content), [""; 0]);
+        content.take_toasts(vec![says("mới nữa")], now);
+        assert_eq!(shown(&content), ["mới nữa"]);
+    }
+
+    #[test]
     fn what_came_while_the_window_of_windows_was_stuck_is_not_shown_twice() {
         let (mut content, now) = (content().0, Instant::now());
         content.config.options[Toggle::Banners] = true;
         content.banners.stuck = true;
         content.take_notes(Some(vec![note(1, "Friend 1")]));
-        content.show_notes(&[Fresh { id: 1, unshown: false }], now);
+        content.show_notes(&[Fresh { id: 1, unshown: false, urgent: false }], now);
         assert_eq!(content.banners.list.len(), 1);
         content.press_banner(u64::MAX - 1, Press::Away);
         // Windows brings it later, and then another one that says the same.

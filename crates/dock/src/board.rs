@@ -19,7 +19,8 @@ use dock_core::{
 };
 use dock_render::{Align, Sprites};
 use dock_system::{
-    actions::open,
+    actions::{let_others_front, open},
+    activate::{act, can},
     com::aside,
     notifications::Notifications,
     quiet::{is_quiet, set_quiet},
@@ -65,7 +66,7 @@ pub struct Inbox {
     /// Whether Windows lets the dock read them. `None` until it has said so.
     allowed: Option<bool>,
     /// Whether notifications stay silent. `None` as long as Windows does not say it.
-    quiet: Option<bool>,
+    pub quiet: Option<bool>,
     /// The month in the panel.
     shown: Month,
     /// The day in it that was chosen, in days since 1970.
@@ -106,11 +107,12 @@ impl Inbox {
 }
 
 /// Asks Windows whether notifications stay silent, on a thread with COM.
-fn read_quiet() {
+pub fn read_quiet() {
     let quiet = is_quiet();
     later(move |content| {
         // The page is made anew.
-        content.panels.typed |= std::mem::replace(&mut content.inbox.quiet, quiet) != quiet && content.is_board_open();
+        content.panels.typed |= std::mem::replace(&mut content.inbox.quiet, quiet) != quiet
+            && (content.is_board_open() || content.shows_widgets());
     });
 }
 
@@ -153,6 +155,18 @@ impl Content {
         if !cfg!(test) {
             aside("quiet", read_quiet);
         }
+    }
+
+    /// Has notifications stay silent, or be heard again.
+    pub fn hush(&mut self, quiet: bool) -> Then {
+        self.inbox.quiet = Some(quiet);
+        if !cfg!(test) {
+            aside("quiet", move || {
+                set_quiet(quiet);
+                read_quiet();
+            });
+        }
+        Then::Stay
     }
 
     pub fn is_board_open(&self) -> bool {
@@ -217,17 +231,40 @@ impl Content {
         self.badges.set(&counts, |text| sprites.text(text, scale).ok());
     }
 
-    fn drop_note(&mut self, id: u32) {
+    pub fn drop_note(&mut self, id: u32) {
         if self.inbox.notes.remove(id) {
             self.inbox.reader.iter().for_each(|reader| reader.remove(id));
         }
     }
 
-    /// Brings the app of a notification forward, or opens it.
+    /// Opens what a notification is about.
     pub fn open_note(&mut self, id: u32) -> Then {
-        let app_id = self.inbox.notes.get(id).map(|note| note.app_id.clone()).unwrap_or_default();
-        let on_dock = self.app_of(&app_id).and_then(|key| self.apps.get(&key));
-        let key = AppKey::new(Some(&app_id), "");
+        self.act_on_note(id, None, None)
+    }
+
+    /// Does what a click on a notification is for, or on this one of its buttons.
+    pub fn act_on_note(&mut self, id: u32, button: Option<usize>, typed: Option<String>) -> Then {
+        let Some(note) = self.inbox.notes.get(id) else { return Then::Leave };
+        let (app_id, ways) = (note.app_id.clone(), note.ways.clone());
+        let what = match button {
+            Some(n) => ways.buttons.get(n).map(|button| button.act.clone()).unwrap_or_default(),
+            None => ways.whole.clone(),
+        };
+        if can(&what, &ways) && !cfg!(test) {
+            let_others_front();
+            let name = app_id.clone();
+            act(&app_id, &what, &ways, typed, move || later(move |content| content.open_app_of(&name)));
+        } else if button.is_none() {
+            self.open_app_of(&app_id);
+        }
+        self.drop_note(id);
+        Then::Leave
+    }
+
+    /// Brings the app with this id forward, or opens it.
+    fn open_app_of(&mut self, app_id: &str) {
+        let on_dock = self.app_of(app_id).and_then(|key| self.apps.get(&key));
+        let key = AppKey::new(Some(app_id), "");
         if let Some(window) = on_dock.and_then(|app| app.windows.last().copied()) {
             self.bring(window);
         } else if self.start.app(&key).is_some() {
@@ -235,8 +272,6 @@ impl Content {
         } else if !app_id.is_empty() {
             open(&format!("shell:AppsFolder\\{app_id}"), |_| {});
         }
-        self.drop_note(id);
-        Then::Leave
     }
 
     pub fn board(&self, width: Width) -> Page {
@@ -272,16 +307,7 @@ impl Content {
             let r = if bare { R - 32.0 } else { R - 100.0 };
             let moon = [r - 30.0, t, r, b];
             let face = if quiet { block(9.0, FILL) } else { Face::Area };
-            page.put("quiet", moon, face).does(move |content| {
-                content.inbox.quiet = Some(!quiet);
-                if !cfg!(test) {
-                    aside("quiet", move || {
-                        set_quiet(!quiet);
-                        read_quiet();
-                    });
-                }
-                Then::Stay
-            });
+            page.put("quiet", moon, face).does(move |content| content.hush(!quiet));
             page.put("moon sign", moon, symbol('\u{E7ED}', 14.0, if quiet { BRASS } else { INK }));
         }
         let end = if bare {

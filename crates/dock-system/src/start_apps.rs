@@ -137,4 +137,12 @@ mod tests {
         assert!(apps.iter().any(|app| app.is_app));
         assert!(apps.iter().all(|app| app.place.ends_with(&[0, 0])));
     }
+
+    #[test]
+    #[ignore = "shows what is installed here"]
+    fn show_apps() {
+        for app in start_apps() {
+            println!("APP|{}|{}|{}|{}", app.name, app.open, app.is_app, app.file.unwrap_or_default());
+        }
+    }
 }

@@ -38,6 +38,8 @@ pub enum Part {
     Store,
     Settings,
     Clock(f32),
+    /// Tells of a newer version of the dock. No user puts it anywhere: it comes and goes by itself.
+    Update(f32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -52,6 +54,7 @@ pub enum ItemKey {
     Store,
     Settings,
     Clock,
+    Update,
     /// Between the middle and the zone at this end.
     Line(End),
     /// Free space on this side of the middle, on a bar that is wider than what stands on it.
@@ -129,7 +132,7 @@ pub fn row(zones: [&[Part]; 3], apps: &[AppKey], Fit { icon, room, most, wide, s
                 Part::Window(.., wide) => (icons, titles, longest) = (icons + 1, titles + 1, longest.max(*wide)),
                 Part::Drawer | Part::Store | Part::Settings => rest += DRAWER,
                 Part::Tray(_) => rest += SMALL,
-                Part::Widget(_, wide) | Part::Clock(wide) => rest += wide,
+                Part::Widget(_, wide) | Part::Clock(wide) | Part::Update(wide) => rest += wide,
             }
         }
         let cell = (most - rest) / icons.max(1) as f32;
@@ -155,6 +158,7 @@ pub fn row(zones: [&[Part]; 3], apps: &[AppKey], Fit { icon, room, most, wide, s
                 Part::Store => cells.push((ItemKey::Store, DRAWER)),
                 Part::Settings => cells.push((ItemKey::Settings, DRAWER)),
                 Part::Clock(wide) => cells.push((ItemKey::Clock, wide)),
+                Part::Update(wide) => cells.push((ItemKey::Update, wide)),
             }
         }
         cells
@@ -289,6 +293,14 @@ mod tests {
             [ItemKey::Start, ItemKey::Line(End::Right), music, system, quick, ItemKey::Drawer, ItemKey::Clock]
         );
         assert_eq!((row.width, row.icon, row.dropped.len()), (395.0 + 310.0, 30.0, 0));
+    }
+
+    #[test]
+    fn a_newer_version_stands_right_before_the_clock_and_takes_nothing_away() {
+        let row = usual(5, &[MUSIC, Part::Update(90.0), Part::Clock(42.0)], USUAL);
+        let keys = keys(&row);
+        assert_eq!(keys[keys.len() - 2..], [ItemKey::Update, ItemKey::Clock]);
+        assert_eq!(row.dropped.len(), 0);
     }
 
     #[test]

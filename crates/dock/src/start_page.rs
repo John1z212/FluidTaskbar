@@ -2,6 +2,7 @@
 
 use dock_core::{
     apps::AppKey,
+    clock::hour_text,
     desk::size_text,
     find::{Found, find, settings},
     options::Toggle,
@@ -14,13 +15,15 @@ use dock_render::Align;
 use dock_system::{
     actions::{open, open_as_admin, show_in_folder},
     everything::{Alone, Hit},
-    files::{choose_program, show_menu, show_properties, take_file},
+    files::{choose_program, show_menu, show_properties, take_files},
     power::Power,
 };
 
 use crate::{
     content::Content,
-    page::{BRASS, DARK, Face, Grip, INK, LINE, Page, Part, PartId, SOFT, Then, Width, block, id, symbol, text},
+    page::{
+        BRASS, DARK, DEEP, FILL, Face, Grip, INK, LINE, Page, Part, PartId, SOFT, Then, Width, block, id, symbol, text,
+    },
     start::{Over, View, is_program, key_of, name_of, turn_off},
 };
 
@@ -108,7 +111,9 @@ impl Content {
         page.put("typed", [L + 45.0, L, R - 14.0, L + ROW], words);
         if !start.is_renaming() {
             let at = (L + 45.0, L + ROW / 2.0);
-            start.field.put_caret(page, self.caret(), at, TYPED, (14.0, 400), width);
+            let (colour, on) = self.caret();
+            let caret = (colour, on && start.over != Over::Powers);
+            start.field.put_caret(page, caret, at, TYPED, (14.0, 400), width);
         }
         sheet.invite(width);
         // What tells of Everything stands in the place of the apps.
@@ -122,7 +127,7 @@ impl Content {
         sheet.page.first.take_if(|_| !start.is_finding());
         match start.over {
             Over::Nothing => {}
-            Over::Powers => sheet.powers(),
+            Over::Powers => sheet.powers(width),
             Over::Everything => sheet.about_everything(width),
         }
         sheet.page
@@ -388,8 +393,10 @@ impl<'a> Sheet<'a> {
     }
 
     /// The menu that comes out of the power button. What is used most is nearest to it.
-    fn powers(&mut self) {
-        const WIDE: f32 = 196.0;
+    fn powers(&mut self, width: Width) {
+        const WIDE: f32 = 236.0;
+        /// What stands above the rows: when the computer is to be turned off.
+        const LATER: f32 = 130.0;
         const TALL: f32 = 38.0;
         const AROUND: f32 = 6.0;
         let (sleep, hibernate) = self.content.start.can_rest;
@@ -403,8 +410,10 @@ impl<'a> Sheet<'a> {
         ];
         let all: Vec<_> = all.into_iter().filter(|(.., can, _)| *can).collect();
         let (l, b) = (R - WIDE, 462.0);
-        let t = b - 2.0 * AROUND - all.len() as f32 * TALL;
+        let t = b - 2.0 * AROUND - all.len() as f32 * TALL - LATER;
         self.cover("powers", [l, t, R, b], POWER);
+        self.later([l + AROUND, t + AROUND, R - AROUND], width);
+        let t = t + LATER;
         let (letters, page) = (self.content.start.letters, &mut self.page);
         for (n, (name, sign, what, _, letter)) in all.into_iter().enumerate() {
             let t = t + AROUND + n as f32 * TALL;
@@ -413,10 +422,77 @@ impl<'a> Sheet<'a> {
                 .does(move |_| turn_off(what))
                 .letter(letter.filter(|_| letters));
             page.put(("power sign", sign), [l + 8.0, t, l + 28.0, b], act(sign));
-            page.put(("power name", sign), [l + 40.0, t, R - 12.0, b], text(name, 13.0, 400, INK, 136.0, Align::Left));
+            page.put(("power name", sign), [l + 40.0, t, R - 12.0, b], text(name, 13.0, 400, INK, 176.0, Align::Left));
         }
         // Enter by mistake must do no harm.
-        page.first = Some(id(("power", '\u{E72E}')));
+        let typed = !self.content.start.minutes.text().is_empty();
+        page.first = (!typed).then(|| id(("power", '\u{E72E}')));
+    }
+
+    /// In how long the computer is turned off by itself, or when it will be.
+    fn later(&mut self, [l, t, r]: [f32; 3], width: Width) {
+        const GAP: f32 = 6.0;
+        let known = &self.content.shelf.known;
+        let [red, green, blue, _] = self.content.config.options.skin.accent.rgba();
+        let (words, weight, ink) = match known.off {
+            Some((at, _)) => {
+                let at = hour_text(at, known.east);
+                (says!("Tắt máy lúc {at}", "Shuts down at {at}"), 600, [red, green, blue, 1.0])
+            }
+            None => (say("Hẹn giờ tắt máy", "Shut down later").into(), 400, INK),
+        };
+        let all: &[(&str, Option<u32>)] = if known.off.is_some() {
+            &[(say("Lùi 30 phút", "30 min later"), Some(30)), (say("Bỏ hẹn", "Cancel"), None)]
+        } else {
+            &[
+                (say("30p", "30 min"), Some(30)),
+                (say("1 giờ", "1 h"), Some(60)),
+                (say("2 giờ", "2 h"), Some(120)),
+                (say("4 giờ", "4 h"), Some(240)),
+            ]
+        };
+        let page = &mut self.page;
+        page.put("later sign", [l + 8.0, t, l + 28.0, t + 38.0], symbol('\u{E916}', 15.0, ink));
+        page.put("later", [l + 40.0, t, r - 6.0, t + 38.0], text(words, 13.0, weight, INK, 176.0, Align::Left));
+        let (l, r, t) = (l + 6.0, r - 6.0, t + 39.0);
+        let wide = (r - l + GAP) / all.len() as f32 - GAP;
+        for (n, &(name, minutes)) in all.iter().enumerate() {
+            let l = l + n as f32 * (wide + GAP);
+            let rect = [l, t, l + wide, t + 34.0];
+            page.put(("later in", name), rect, block(10.0, FILL)).does(move |content| {
+                content.touch().put_off(minutes);
+                Then::Stay
+            });
+            page.put(("later in name", name), rect, text(name, 12.5, 600, INK, wide - 4.0, Align::Middle));
+        }
+        let (typed, t, b) = (&self.content.start.minutes, t + 40.0, t + 74.0);
+        page.put("minutes bed", [l, t, r, b], block(10.0, [0.0, 0.0, 0.0, 0.20]));
+        page.put("minutes sign", [l + 8.0, t, l + 26.0, b], symbol('\u{E70F}', 12.0, SOFT));
+        let (from, any) = (l + 34.0, !typed.text().is_empty());
+        let (words, colour) =
+            if any { (typed.text(), INK) } else { (say("Hoặc gõ số phút", "Or type the minutes"), SOFT) };
+        page.put(("minutes", any), [from, t, r - 8.0, b], text(words, 13.0, 400, colour, r - from - 8.0, Align::Left));
+        typed.put_caret(page, self.content.caret(), (from, (t + b) / 2.0), 60.0, (13.0, 400), width);
+        page.put("later line", [l + 2.0, b + 8.0, r - 2.0, b + 9.0], block(0.0, LINE));
+        let Some(minutes) = self.content.start.minutes() else {
+            if any {
+                let words = text(say("1 tới 1440", "1 to 1440"), 12.0, 400, SOFT, 90.0, Align::Right);
+                page.put("minutes most", [r - 102.0, t, r - 12.0, b], words);
+            }
+            return;
+        };
+        let from = from + width(typed.text(), 13.0, 400) + 6.0;
+        page.put(
+            "minutes unit",
+            [from, t, from + 32.0, b],
+            text(say("phút", "min"), 13.0, 400, SOFT, 32.0, Align::Left),
+        );
+        let at = hour_text(known.now + f64::from(minutes) * 60.0, known.east);
+        let words = says!("Tắt {at}", "Off {at}");
+        let l = r - width(&words, 12.5, 600).ceil() - 26.0;
+        let rect = [l, t + 5.0, r - 5.0, b - 5.0];
+        page.put("minutes set", rect, block(8.0, [red, green, blue, 0.92])).does(Content::set_minutes);
+        page.put("minutes set name", rect, text(words, 12.5, 600, DEEP, rect[2] - rect[0] - 4.0, Align::Middle));
     }
 
     fn title(&mut self, name: &str) {
@@ -597,11 +673,11 @@ impl<'a> Sheet<'a> {
             }),
             (say("Ghim vào Start", "Pin to Start"), '\u{E718}', |content, file| content.pin_file(&file.path)),
             (say("Chép", "Copy"), '\u{E8C8}', |content, file| {
-                take_file(&file.path, false);
+                take_files(vec![file.path.clone()], false);
                 content.says(say("Đã chép file. Dán ở thư mục bạn muốn.", "File copied. Paste it in any folder."))
             }),
             (say("Cắt", "Cut"), '\u{E8C6}', |content, file| {
-                take_file(&file.path, true);
+                take_files(vec![file.path.clone()], true);
                 content.says(say("Đã cắt file. Dán ở thư mục bạn muốn.", "File cut. Paste it in any folder."))
             }),
             (say("Chép đường dẫn", "Copy path"), '\u{E71B}', |content, file| {

@@ -14,13 +14,16 @@ use windows::{
 };
 
 use crate::{
-    programs::{name_of, program},
+    programs::{Program, name_of, program},
     watch::Watch,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Load {
     pub name: String,
+    /// Where it lies, and how Windows knows it, as far as it may be asked.
+    pub exe: String,
+    pub app_id: Option<String>,
     /// Part of the whole processor, from 0 to 1.
     pub cpu: f32,
     /// Bytes nobody else uses.
@@ -35,7 +38,7 @@ pub struct Busy {
 }
 
 /// So many of each are told.
-const MOST: usize = 5;
+pub const MOST: usize = 4;
 
 struct Process {
     pid: u32,
@@ -52,8 +55,8 @@ type Ran = HashMap<(u32, i64), i64>;
 
 pub struct Looks {
     buffer: Vec<u64>,
-    /// What the user calls each program.
-    names: HashMap<String, String>,
+    /// What the user calls each program, and what it is.
+    names: HashMap<String, (String, Program)>,
     /// How long each process had worked at the last look.
     before: Option<(Instant, Ran)>,
 }
@@ -82,8 +85,9 @@ impl Looks {
         let mut apps: Vec<_> = apps.into_iter().collect();
         let mut first = |apps: &[(&str, (u32, Load))]| -> Vec<Load> {
             let named = apps.iter().take(MOST).map(|(image, (pid, load))| {
-                let name = self.names.entry((*image).into()).or_insert_with(|| name(image, *pid)).clone();
-                Load { name, ..*load }
+                let named = self.names.entry((*image).into()).or_insert_with(|| named(image, *pid));
+                let (name, Program { exe, app_id }) = named;
+                Load { name: name.clone(), exe: exe.clone(), app_id: app_id.clone(), ..*load }
             });
             named.collect()
         };
@@ -95,10 +99,11 @@ impl Looks {
 }
 
 /// The name an app gives itself, or that of its file: some may not be asked.
-fn name(image: &str, pid: u32) -> String {
+fn named(image: &str, pid: u32) -> (String, Program) {
     let program = program(pid);
     let name = name_of(program.app_id.as_deref(), &program.exe);
-    if name.is_empty() { image.strip_suffix(".exe").unwrap_or(image).into() } else { name }
+    let name = if name.is_empty() { image.strip_suffix(".exe").unwrap_or(image).into() } else { name };
+    (name, program)
 }
 
 fn processes(buffer: &mut Vec<u64>) -> Vec<Process> {

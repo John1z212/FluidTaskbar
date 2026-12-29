@@ -17,12 +17,13 @@ use dock_core::{
     options::{Options, Skin, Slider},
     row::ItemKey,
     scenery::Show,
+    widgets::Widget,
 };
 use dock_render::{Drawn, Glass, GlassParams, MARGIN, MELT, Name, Names, Sprites, UNCUT, reach_of};
 use dock_system::{
     actions::switch_to,
     capture::{Capture, CaptureEvent},
-    drop::{DropNews, DropWatch, watch_drops},
+    drop::{DropNews, DropWatch, carry, watch_drops},
     gpu::{Backdrop, Device},
     home::own_name,
     icons::Icon,
@@ -71,6 +72,9 @@ const ZOOM: f32 = 32.0;
 /// The picture of the screen grows and shrinks in steps of this many pixels, so that most apps
 /// come and go without a new one.
 const STEP: i32 = 64;
+/// While a panel is open so much is drawn beside it and the bar: the bar may grow. Once something needs
+/// more, all of the monitor is drawn, see `is_cut`.
+const ROOM: f32 = MARGIN + ZOOM;
 /// The window ends this far below the top of the monitor: Windows takes one that covers
 /// everything for a game.
 const TOP: f32 = 24.0;
@@ -155,13 +159,33 @@ impl Layout {
         let zoom = if hover == Hover::Zoom { ZOOM } else { 0.0 };
         let near = self.bar.grown((reach_of(skin) * self.scale).ceil() as i32).within(self.monitor);
         let sides = ((near.l - self.monitor.l - (zoom * self.scale) as i32) / STEP * STEP).max(0);
-        Rect { l: self.monitor.l + sides, r: self.monitor.r - sides, ..near }
+        // An even number of rows: the glass is given half of them.
+        let (t, b) = ((near.t - self.monitor.t) & !1, (near.b - self.monitor.t + 1) & !1);
+        Rect {
+            l: self.monitor.l + sides,
+            r: self.monitor.r - sides,
+            t: self.monitor.t + t,
+            b: (self.monitor.t + b).min(self.monitor.b),
+        }
     }
 
-    /// What is drawn once a bubble stands `at` this place, with all of its shadow.
+    /// What is drawn once a bubble stands `at` this place, with all of its shadow, if it is `view`
+    /// now. No wider than needed: a panel is high, and Windows keeps three pictures of it all.
     fn with_shadow(&self, at: Rect, view: Rect) -> Rect {
-        let top = (at.t - (MARGIN * self.scale).ceil() as i32).max(self.window.t);
-        Rect { t: top.min(view.t), ..view }
+        let all = at.grown((MARGIN * self.scale).ceil() as i32).within(self.monitor);
+        let top = all.t.max(self.window.t);
+        if top >= view.t && all.l >= view.l && all.r <= view.r {
+            return view;
+        }
+        let near = self.bar.union(at).grown((ROOM * self.scale) as i32).within(self.monitor);
+        let near = if view == self.view { near } else { near.union(view) };
+        Rect { l: near.l, r: near.r, t: top.min(view.t), ..view }
+    }
+
+    /// Whether something at these places of the `view` goes past its sides.
+    fn is_cut(&self, view: Rect, mut edges: impl Iterator<Item = (f32, f32)>) -> bool {
+        let (left, right) = (view.l > self.monitor.l, view.r < self.monitor.r);
+        (left || right) && edges.any(|(l, r)| left && l < 0.0 || right && r > view.width() as f32)
     }
 
     /// Pixels measured from the middle of the bar and its top at rest, on the screen.
@@ -247,7 +271,7 @@ impl Bar {
         let layout = Layout::new(monitor, replace, &content.config.options)?;
         let (windows, panel) = windows()?;
         let device = Device::for_monitor(monitor)?;
-        let glass = Glass::new(&device, windows.0, layout.view.t - layout.window.t, size(layout.view))?;
+        let glass = Glass::new(&device, windows.0, (0, layout.view.t - layout.window.t), size(layout.view))?;
         let mut sprites = Sprites::new(&device)?;
         sprites.set_font(&content.config.options.font);
         sprites.set_ink(content.config.options.skin.ink.ink());
@@ -452,8 +476,8 @@ impl Bar {
         content.scene.set_hover(content.config.hover);
         let was = replace(&mut self.layout, layout);
         // The bubble stays open, and may reach above what the bar needs.
-        let top = if self.panel.at.is_some() { self.view.t } else { layout.view.t };
-        let view = Rect { t: layout.view.t.min(top), ..layout.view };
+        let now = if self.panel.at.is_some() { self.view } else { layout.view };
+        let view = Rect { t: layout.view.t.min(now.t), l: now.l, r: now.r, ..layout.view };
         if (was.window, self.view) != (layout.window, view) {
             self.see(view)?;
         }
@@ -465,7 +489,7 @@ impl Bar {
     /// Draws into this part of the screen from the next frame on.
     fn see(&mut self, view: Rect) -> Result<()> {
         (self.view, self.dirty) = (view, true);
-        self.glass.place(view.t - self.layout.window.t, size(view))
+        self.glass.place((view.l - self.layout.window.l, view.t - self.layout.window.t), size(view))
     }
 
     /// Looks at the part of the screen that the bar and the bubble can show.
@@ -761,6 +785,22 @@ impl Bar {
     pub fn follow_pointer(&mut self, content: &mut Content) -> Result<()> {
         let at = self.demo.map_or(self.pointer, |since| self.demo_pointer(since.elapsed()));
         let at = at.map(|at| self.centred(at));
+        // Lifted off the bar, the files at hand go along to where the user lets go of them.
+        let lifted = |grip: &Grip| {
+            grip.key == ItemKey::Widget(Widget::Files) && grip.let_go(at, None, self.layout.scale) == LetGo::Off
+        };
+        if self.pressed.as_ref().is_some_and(lifted) {
+            let files = content.files_at_hand();
+            if !files.is_empty() {
+                (self.pressed, self.pointer, content.held) = (None, None, None);
+                content.drop_app(&ItemKey::Widget(Widget::Files), LetGo::Off);
+                // SAFETY: Whoever carries the files has the pointer from now on.
+                let _ = unsafe { ReleaseCapture() };
+                carry(files);
+                self.wake();
+                return self.arrange(content);
+            }
+        }
         let grip = self
             .pressed
             .as_mut()
@@ -968,7 +1008,19 @@ impl Bar {
             skin: content.config.options.skin,
             stain: content.dye.now(),
         };
-        self.glass.draw(view, &params, &mut self.sprites, content.quads(x, y))
+        let quads = content.quads(x, y);
+        let glass = [Some(bar), bubble.map(|(rect, _)| rect)].into_iter().flatten();
+        let glass = glass.map(|[l, _, r, _]| (l - MARGIN * scale, r + MARGIN * scale));
+        let seen = quads.iter().filter(|quad| quad.alpha > 0.0).map(|quad| {
+            let ([l, _, r, _], [from, _, to, _]) = (quad.rect, quad.clip.unwrap_or(quad.rect));
+            (l.max(from), r.min(to))
+        });
+        if self.layout.is_cut(view, glass.chain(seen)) {
+            // The bar has grown, or something is dragged far: from now on all of it is drawn.
+            self.see(Rect { l: monitor.l, r: monitor.r, ..view })?;
+            return self.draw(content);
+        }
+        self.glass.draw(view, &params, &mut self.sprites, quads)
     }
 
     /// Has Windows draw the live pictures where the bubble leaves room for them.
@@ -1109,9 +1161,16 @@ mod tests {
         assert_eq!(layout.view.b - layout.bar.b, 40);
         let bubble = Rect { l: 600, t: 500, r: 900, b: 900 };
         let view = layout.with_shadow(bubble, layout.view);
-        assert_eq!(view, Rect { t: 460, ..layout.view });
+        assert_eq!(view, Rect { t: 460, l: layout.bar.l.min(600) - 72, r: layout.bar.r.max(900) + 72, ..layout.view });
         assert_eq!(layout.with_shadow(Rect { t: 700, ..bubble }, view), view, "it is still drawn while it closes");
         assert_eq!(layout.with_shadow(Rect { t: 30, ..bubble }, view).t, layout.window.t);
+        // Over to one at the edge: what was drawn still is, and nothing is cut there.
+        let far = layout.with_shadow(Rect { l: 1600, r: 1908, ..bubble }, view);
+        assert_eq!((far.l, far.r), (view.l, SCREEN.r));
+        let cut = |view: Rect, l: f32, r: f32| layout.is_cut(view, [(l, r)].into_iter());
+        let wide = view.width() as f32;
+        assert!(!cut(view, 0.0, wide) && cut(view, -1.0, 9.0) && cut(view, 0.0, wide + 1.0));
+        assert!(!cut(far, 0.0, 9999.0) && !cut(layout.view, -9.0, 9999.0), "that is not on the screen anyway");
     }
 
     #[test]

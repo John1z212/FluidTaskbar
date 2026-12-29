@@ -9,6 +9,7 @@
 use std::{
     cell::RefCell,
     ffi::c_void,
+    iter::successors,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst},
@@ -146,6 +147,11 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         },
         _ => {}
     }
+    if is_command(msg, wparam.0) {
+        // SAFETY: Passes on numbers. Not waited for: what it opens may stay for as long as it likes.
+        let _ = unsafe { PostMessageW(explorers().or_else(|| below(hwnd)), msg, wparam, lparam) };
+        return LRESULT(0);
+    }
     if msg != WM_COPYDATA && msg < WM_USER {
         // SAFETY: Passes on exactly what Windows sent.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -156,6 +162,22 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     // SAFETY: Passes on exactly what came; a window that hangs is given up.
     unsafe { SendMessageTimeoutW(real, msg, wparam, lparam, SMTO_ABORTIFHUNG, WAITS, Some(&mut answer)) };
     LRESULT(answer as isize)
+}
+
+/// Whether the taskbar is told to do something: to open Run or Start, to lay out all windows or
+/// to put them away. Windows itself does so for its own entries, as do scripts.
+fn is_command(msg: u32, what: usize) -> bool {
+    // The lowest four bits are for Windows itself.
+    msg == WM_COMMAND || msg == WM_SYSCOMMAND && what as u32 & 0xFFF0 == SC_TASKLIST
+}
+
+/// The taskbar of Explorer itself. Whatever else lies above it may keep a command.
+fn explorers() -> Option<HWND> {
+    // SAFETY: A plain question.
+    let shell = process_of(unsafe { GetShellWindow() }.0 as isize);
+    // They may change places meanwhile, and it must not go round for ever.
+    let mut all = successors(next(None), |window| next(Some(*window))).take(16);
+    all.find(|window| shell != 0 && process_of(window.0 as isize) == shell)
 }
 
 /// Reads what a program told about a window.
@@ -366,6 +388,16 @@ fn window_of(entry: &Entry) -> HWND {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_goes_to_explorer_and_nothing_else_of_windows_does() {
+        // Run, and the desktop.
+        assert!(is_command(WM_COMMAND, 401) && is_command(WM_COMMAND, 419));
+        assert!(is_command(WM_SYSCOMMAND, SC_TASKLIST as usize) && is_command(WM_SYSCOMMAND, SC_TASKLIST as usize | 3));
+        for (msg, what) in [(WM_SYSCOMMAND, SC_CLOSE as usize), (WM_CLOSE, 0), (WM_TIMER, 1), (WM_COPYDATA, 0)] {
+            assert!(!is_command(msg, what), "{msg:#x}");
+        }
+    }
 
     #[test]
     fn what_is_heard_goes_down_and_never_back_up() {

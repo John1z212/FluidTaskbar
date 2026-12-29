@@ -13,7 +13,7 @@ use windows::{
 };
 
 /// Whether this user runs a program whose file name is `wanted`.
-pub fn any_runs(wanted: impl Fn(&str) -> bool) -> bool {
+pub fn any_runs(mut wanted: impl FnMut(&str) -> bool) -> bool {
     // Services of the same name run for everyone, in a session of their own.
     let session = |pid| {
         let mut id = 0;

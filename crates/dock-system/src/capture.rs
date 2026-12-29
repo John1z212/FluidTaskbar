@@ -272,7 +272,7 @@ impl Worker {
             (_, Some(device)) => device.clone(),
             _ => self.device.insert(self.viewer.sibling()?).clone(),
         };
-        Session::open(eyes, device, &self.viewer, self.monitor, region)
+        Session::open(eyes, device, &self.viewer, self.monitor, region, u32::from(helped))
     }
 
     /// The helper could not start or see. Without it the dock itself would be in
@@ -370,10 +370,12 @@ struct Session {
     eyes: Option<Device>,
     /// The region, measured from the monitor's corner.
     region: Rect,
+    /// Its first level is as large as the screen, or already half as large if the helper sees it.
     picture: ID3D11Texture2D,
+    halved: u32,
     mips: ID3D11ShaderResourceView,
-    /// The picture here and for the viewer. They take turns, so the one in use is left alone
-    /// while the next is made.
+    /// The picture here and for the viewer, half as large, as the glass needs no more of it. They
+    /// take turns, so the one in use is left alone while the next is made.
     copies: [(ID3D11Texture2D, Backdrop); 3],
     /// A small copy the processor can read.
     print: ID3D11Texture2D,
@@ -385,7 +387,14 @@ struct Session {
 }
 
 impl Session {
-    fn open(eyes: Option<Device>, device: Device, viewer: &Device, monitor: isize, region: Rect) -> Result<Self> {
+    fn open(
+        eyes: Option<Device>,
+        device: Device,
+        viewer: &Device,
+        monitor: isize,
+        region: Rect,
+        halved: u32,
+    ) -> Result<Self> {
         // SAFETY: Plain calls on live objects.
         let (about, output) = unsafe {
             let adapter = device.d3d.cast::<IDXGIDevice>()?.GetAdapter()?;
@@ -401,9 +410,10 @@ impl Session {
         let output = eyes.as_ref().map(follow).transpose()?;
         let (x, y) = (about.DesktopCoordinates.left, about.DesktopCoordinates.top);
         let size = (region.width() as u32, region.height() as u32);
+        let half = ((size.0 >> 1).max(1), (size.1 >> 1).max(1));
         let print_size = ((size.0 >> PRINT_LEVEL).max(1), (size.1 >> PRINT_LEVEL).max(1));
-        let picture = empty(&device, size, |about| {
-            about.MipLevels = PRINT_LEVEL + 1;
+        let picture = empty(&device, if halved > 0 { half } else { size }, |about| {
+            about.MipLevels = PRINT_LEVEL + 1 - halved;
             about.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
         })?;
         let print = empty(&device, print_size, |about| {
@@ -416,10 +426,11 @@ impl Session {
             region: Rect { l: region.l - x, t: region.t - y, r: region.r - x, b: region.b - y },
             mips: device.view(&picture)?,
             picture,
+            halved,
             copies: [
-                twins(&device, viewer, region, size)?,
-                twins(&device, viewer, region, size)?,
-                twins(&device, viewer, region, size)?,
+                twins(&device, viewer, region, half)?,
+                twins(&device, viewer, region, half)?,
+                twins(&device, viewer, region, half)?,
             ],
             print,
             print_size,
@@ -475,7 +486,7 @@ impl Session {
         Ok(all.any(|r| Rect { l: r.left, t: r.top, r: r.right, b: r.bottom }.intersects(self.region)))
     }
 
-    /// Takes the region out of `screen`, or `pixels` if there are any. The picture is complete once
+    /// Takes the region out of `screen`, or `pixels` if there are any, which are halved. The picture is complete once
     /// `fingerprint` has answered.
     fn copy(&mut self, screen: Option<&ID3D11Texture2D>, pixels: Option<&[u8]>) -> Backdrop {
         self.copies.rotate_left(1);
@@ -488,14 +499,14 @@ impl Session {
         unsafe {
             match (pixels, screen) {
                 (Some(pixels), _) => {
-                    ctx.UpdateSubresource(&self.picture, 0, None, pixels.as_ptr().cast(), (right - left) * 4, 0)
+                    ctx.UpdateSubresource(&self.picture, 0, None, pixels.as_ptr().cast(), (right - left) / 2 * 4, 0)
                 }
                 (None, Some(screen)) => ctx.CopySubresourceRegion(&self.picture, 0, 0, 0, 0, screen, 0, Some(&area)),
                 // Not without a helper or somebody who follows the screen.
                 (None, None) => {}
             }
-            ctx.CopySubresourceRegion(copy, 0, 0, 0, 0, &self.picture, 0, None);
             ctx.GenerateMips(&self.mips);
+            ctx.CopySubresourceRegion(copy, 0, 0, 0, 0, &self.picture, 1 - self.halved, None);
         }
         seen.clone()
     }
@@ -508,7 +519,7 @@ impl Session {
         // SAFETY: Both textures belong to this device and have the same size at this level. The
         // mapped memory holds `h` rows and is read before Unmap.
         unsafe {
-            ctx.CopySubresourceRegion(&self.print, 0, 0, 0, 0, &self.picture, PRINT_LEVEL, None);
+            ctx.CopySubresourceRegion(&self.print, 0, 0, 0, 0, &self.picture, PRINT_LEVEL - self.halved, None);
             ctx.Flush();
             for _ in 0..50 {
                 let flags = D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32;

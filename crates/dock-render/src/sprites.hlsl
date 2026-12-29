@@ -31,7 +31,7 @@ struct Corner {
     nointerpolation float4 more : MORE;
 };
 
-static const float BLOCK = 0, ICON = 1, COVER = 3, VIAL = 4, FIELD = 5, HUES = 6, PLATE = 7, DROP = 8;
+static const float BLOCK = 0, ICON = 1, COVER = 3, VIAL = 4, FIELD = 5, HUES = 6, PLATE = 7, DROP = 8, RING = 9;
 
 Corner sprite_corner(Quad q) {
     Corner c;
@@ -91,6 +91,20 @@ float4 vial(float2 p, float4 rect, float4 liquid, float full) {
     colour.a = light + colour.a * (1 - light);
     colour.rgb = light + (wet * liquid.a * saturate(body)) * (1 - light);
     return colour * inside;
+}
+
+// A groove around the middle, `full` of this colour from the top around to the right, with round ends.
+float4 ring(float2 p, float4 rect, float4 body, float full, float thick) {
+    float2 side = rect.zw - rect.xy, at = p - (rect.xy + rect.zw) * 0.5;
+    float radius = (min(side.x, side.y) - thick) * 0.5;
+    float d = abs(length(at) - radius);
+    float turn = atan2(at.x, -at.y) / 6.2831853;
+    turn += turn < 0 ? 1 : 0;
+    float2 tip = float2(sin(full * 6.2831853), -cos(full * 6.2831853)) * radius;
+    float along = turn <= full ? d : min(length(at - tip), length(at - float2(0, -radius)));
+    float wet = saturate(0.5 + thick * 0.5 - along) * step(1e-3, full) * body.a;
+    float groove = saturate(0.5 + thick * 0.5 - d) * 0.16;
+    return lerp(groove, float4(body.rgb, 1), wet);
 }
 
 // The colour of the icon near `uv`, spread as frosted glass does, and never too dark to glow.
@@ -163,6 +177,8 @@ float4 sprite(Corner c) : SV_Target {
         colour = dew(p, c);
     } else if (c.more.x == VIAL) {
         colour = vial(p, c.rect, c.colour, c.more.z);
+    } else if (c.more.x == RING) {
+        colour = ring(p, c.rect, c.colour, c.more.z, c.more.y);
     } else if (c.more.x == FIELD || c.more.x == HUES) {
         // Every colour of one hue, stronger to the right and brighter to the top, or all hues.
         float2 at = saturate(c.uv);

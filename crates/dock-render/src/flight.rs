@@ -144,7 +144,7 @@ impl FlightStage {
     /// `hwnd` lies at `place` on the screen.
     pub fn new(device: &Device, hwnd: HWND, place: Rect) -> Result<Self> {
         // Below the pictures Windows itself draws in the window.
-        let surface = Surface::new(device, hwnd, false, 0, (place.width() as u32, place.height() as u32))?;
+        let surface = Surface::new(device, hwnd, false, (0, 0), (place.width() as u32, place.height() as u32))?;
         Ok(Self { surface, place, last: None })
     }
 
