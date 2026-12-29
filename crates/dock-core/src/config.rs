@@ -65,6 +65,8 @@ choices! {
         Planets "planets" "Hành tinh" "Planets",
         Stars "stars" "Chòm sao" "Stars",
         Lens "lens" "Mắt cá" "Fisheye",
+        Shelf "shelf" "Kệ kính" "Glass shelves",
+        Comb "comb" "Tổ ong" "Honeycomb",
         Windows "windows" "Của Windows" "Windows' own",
     }
 }
@@ -86,6 +88,7 @@ choices! {
         Clock "clock" "Mặt đồng hồ" "Clock",
         Flower "flower" "Hoa nở" "Flower",
         Hole "hole" "Lỗ đen" "Black hole",
+        Wings "wings" "Đôi cánh" "Wings",
         Windows "windows" "Của Windows" "Windows' own",
     }
 }

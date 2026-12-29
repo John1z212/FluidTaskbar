@@ -20,6 +20,8 @@ use crate::bar::Frame;
 #[derive(Clone, Copy, Debug, Default)]
 struct Second {
     frames: u32,
+    /// The longest time between two frames, in milliseconds.
+    slowest: f32,
     /// Percent of the time the graphics card drew the bar.
     gpu: f32,
     /// New pictures of the screen behind the dock.
@@ -52,7 +54,9 @@ impl Recorder {
 
     pub fn frame(&mut self, Frame { interval, drawn }: &Frame) {
         self.now.frames += 1;
-        self.frames.push(interval.map(|i| i.as_secs_f32() * 1000.0), drawn.gpu_ms);
+        let interval = interval.map(|i| i.as_secs_f32() * 1000.0);
+        self.now.slowest = self.now.slowest.max(interval.unwrap_or(0.0));
+        self.frames.push(interval, drawn.gpu_ms);
         self.now.gpu += drawn.gpu_ms.unwrap_or(0.0) / 10.0;
         if let Some((frame, beat)) = drawn.shown {
             let (late, lost) = (self.shown.late, self.shown.lost);
@@ -94,8 +98,8 @@ impl Recorder {
             let comma = if i + 1 < self.seconds.len() { "," } else { "" };
             let _ = writeln!(
                 out,
-                "{{\"frames\": {}, \"pictures\": {}, \"cpu\": {:.3}, \"gpu\": {:.2}, \"mb\": {:.2}, \"handles\": {}, \"late\": {}, \"lost\": {}}}{comma}",
-                s.frames, s.pictures, s.cpu, s.gpu, s.mb, s.handles, s.late, s.lost
+                "{{\"frames\": {}, \"slowest\": {:.1}, \"pictures\": {}, \"cpu\": {:.3}, \"gpu\": {:.2}, \"mb\": {:.2}, \"handles\": {}, \"late\": {}, \"lost\": {}}}{comma}",
+                s.frames, s.slowest, s.pictures, s.cpu, s.gpu, s.mb, s.handles, s.late, s.lost
             );
         }
         out + "]\n}\n"
@@ -141,7 +145,10 @@ mod tests {
         assert!(
             report.starts_with("{\n\"frames\": 1, \"p50\": 7.000, \"p95\": 7.000, \"max\": 7.000, \"gpu_p95\": 2.000,")
         );
-        assert!(report.contains("{\"frames\": 1, \"pictures\": 1, \"cpu\": ") && report.contains("\"gpu\": 0.20,"));
+        assert!(
+            report.contains("{\"frames\": 1, \"slowest\": 7.0, \"pictures\": 1, \"cpu\": ")
+                && report.contains("\"gpu\": 0.20,")
+        );
         assert_eq!((report.matches("},\n").count(), report.ends_with("}\n]\n}\n")), (1, true));
         assert!(size().0 > 0.1 && size().1 > 0);
     }

@@ -4,7 +4,7 @@
 use std::f32::consts::{PI, TAU};
 
 use crate::{
-    cards::{CARD, EYE, Pose, Spot, clear, mix, soft},
+    cards::{CARD, EYE, Pose, Spot, clear, mix, soft, unit},
     config::WinTab,
     geometry::Rect,
     switch::Way,
@@ -14,7 +14,7 @@ use crate::{
 const WIDE: f32 = 1548.0;
 const TOP: f32 = -398.0;
 const BOTTOM: f32 = 326.0;
-const MIDDLE: f32 = (TOP + BOTTOM) / 2.0;
+pub(crate) const MIDDLE: f32 = (TOP + BOTTOM) / 2.0;
 /// No card is larger than this.
 const LARGEST: f32 = 0.78;
 
@@ -67,6 +67,82 @@ impl Grid {
     }
 }
 
+/// Cells with six sides, as bees build them. Each row has one more or one less than the one above.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Comb {
+    pub count: usize,
+    /// In the longest row, and whether that is the first one.
+    pub columns: usize,
+    pub first: bool,
+    pub rows: usize,
+    /// Half of a cell.
+    pub half: (f32, f32),
+    pub scale: f32,
+}
+
+impl Comb {
+    /// As large as they fit.
+    pub fn new(count: usize, (wide, tall): (f32, f32), largest: f32) -> Self {
+        let count = count.max(1);
+        let made =
+            (1..=count).flat_map(|columns| [(columns, true), (columns, false)]).filter_map(|(columns, first)| {
+                let mut comb = Self { count, columns, first, rows: 0, half: (0.0, 0.0), scale: 0.0 };
+                // A row of none would never end, and one of only one more would be a pile.
+                if columns < 2 && count > 1 || !first && count < columns {
+                    return None;
+                }
+                let mut left = count;
+                while left > 0 {
+                    left = left.saturating_sub(comb.long(comb.rows));
+                    comb.rows += 1;
+                }
+                let high = tall / (1.5 * comb.rows as f32 + 0.5);
+                // They may be a little wider than bees like them, as windows are wide.
+                let side = (wide / 2.0 / columns as f32).min(high * 1.126);
+                let high = high.min(side / 0.866);
+                // A card reaches to the upright sides or to the slanted ones.
+                let slant = high / (CARD.1 / CARD.0 + 0.5 * high / side);
+                let scale = (side.min(slant * 1.02) * 0.90 * 2.0 / CARD.0).min(largest);
+                // Few of them need not be larger than their cards.
+                let less = (scale / 0.90 * CARD.0 / 2.0 / side.min(slant * 1.02)).min(1.0);
+                Some(Self { half: (side * less, high * less), scale, ..comb })
+            });
+        // Of two that are as good the one whose last row stands in the middle.
+        let worth = |comb: &Self| {
+            let last = comb.rows - 1;
+            let there = count - (0..last).map(|row| comb.long(row)).sum::<usize>();
+            comb.scale - if (comb.long(last) - there).is_multiple_of(2) { 0.0 } else { 0.012 }
+        };
+        let best = made.reduce(|best, next| if worth(&next) > worth(&best) + 0.001 { next } else { best });
+        best.unwrap_or(Self { count, columns: 1, first: true, rows: 1, half: (wide / 2.0, tall / 2.0), scale: largest })
+    }
+
+    /// How many a row has room for.
+    fn long(&self, row: usize) -> usize {
+        self.columns - usize::from(row.is_multiple_of(2) != self.first)
+    }
+
+    /// Where a cell of this row is, counted from the middle of all. Beyond the ends there are more.
+    pub fn cell(&self, row: i32, column: i32) -> (f32, f32) {
+        let long = self.long(row.rem_euclid(2) as usize) as f32;
+        let x = (column as f32 - (long - 1.0) / 2.0) * 2.0 * self.half.0;
+        (x, (row as f32 - (self.rows - 1) as f32 / 2.0) * 1.5 * self.half.1)
+    }
+
+    /// The row of a card and where in it. A last row that is not full stands in the middle, as
+    /// far as its cells allow.
+    pub fn at(&self, n: usize) -> (i32, i32) {
+        let (mut row, mut left) = (0, n);
+        while left >= self.long(row) && row + 1 < self.rows {
+            left -= self.long(row);
+            row += 1;
+        }
+        let there = self.count + left - n;
+        let off = if row + 1 == self.rows { self.long(row).saturating_sub(there) / 2 } else { 0 };
+        (row as i32, (left + off) as i32)
+    }
+}
+
 /// All cards at one moment.
 #[derive(Clone, Copy, Debug)]
 pub struct View {
@@ -99,6 +175,10 @@ const HANGS: f32 = 13.0;
 /// The desk is tipped and turned like this, and is so far away.
 const DESK: (f32, f32) = (46.0, -24.0);
 const FAR: [f32; 3] = [20.0, -42.0, -1130.0];
+/// What is between two rows on shelves, how deep a shelf is, and how far the chosen one is lifted.
+const BETWEEN: f32 = 78.0;
+const DEEP: f32 = 48.0;
+const LIFT: f32 = 9.0;
 /// The desktop on the desk.
 pub const DESKTOP: (f32, f32) = (1600.0, 1000.0);
 
@@ -112,12 +192,28 @@ impl View {
             WinTab::Lamps => ((58.0, 70.0), (WIDE, BOTTOM - TOP), 0.66),
             WinTab::Stars => ((96.0, 92.0), (WIDE, BOTTOM - TOP), 0.60),
             WinTab::Desk => ((46.0, 52.0), (1900.0, 900.0), 0.98),
+            WinTab::Shelf => ((44.0, BETWEEN), (WIDE - 40.0, BOTTOM - TOP), 0.70),
             WinTab::Dome => ((40.0, 40.0), (WIDE + 240.0, BOTTOM - TOP + 60.0), 0.80),
             _ => ((38.0, 38.0), (WIDE, BOTTOM - TOP), LARGEST),
         };
         // Many small cards need less between them than a few large ones.
         let less = (12.0 / self.count.max(1) as f32).sqrt().clamp(0.4, 1.0);
         Grid::new(self.count, room, (gap.0 * less, gap.1 * less), largest)
+    }
+
+    /// The cells the cards are in.
+    pub fn comb(&self) -> Comb {
+        Comb::new(self.count, (WIDE, BOTTOM - TOP), 0.66)
+    }
+
+    /// Where the cards of this row stand, and how deep their shelf is.
+    pub fn shelf(&self, row: usize) -> (f32, f32) {
+        let less = (12.0 / self.count.max(1) as f32).sqrt().clamp(0.4, 1.0);
+        let grid = self.grid();
+        // Where there is only one it may be deeper.
+        let deep = DEEP * less * if grid.rows == 1 { 2.0 } else { 1.0 };
+        let middle = MIDDLE + (row as f32 - (grid.rows - 1) as f32 / 2.0) * grid.step.1;
+        (middle + (CARD.1 * grid.scale - deep) / 2.0, deep)
     }
 
     /// The angles of the desk.
@@ -292,6 +388,22 @@ impl View {
                 let (x, w) = cut(self.eye.0, n % grid.columns, wide, (-WIDE / 2.0, WIDE));
                 let (y, h) = cut(self.eye.1, row, grid.rows, (TOP, BOTTOM - TOP));
                 spot = Spot { x, y, scale: (w / CARD.0).min(h / CARD.1).min(LARGEST / 0.94) * 0.94, ..spot };
+            }
+            WinTab::Shelf => {
+                // Whatever its height, it stands on the shelf.
+                let (floor, _) = self.shelf(grid.row(n).0);
+                spot.y = floor - size.1 / unit(self.room) * spot.scale / 2.0 - LIFT * p;
+                spot.turned = degrees(px * 4.0);
+            }
+            WinTab::Comb => {
+                let comb = self.comb();
+                let (row, column) = comb.at(n);
+                let (x, y) = comb.cell(row, column);
+                (spot.x, spot.y) = (x, y + MIDDLE);
+                // All of it breathes, as a wave that goes over it.
+                let breath = 1.0 + 0.014 * (t * 1.5 + x * 0.004 + y * 0.006).sin();
+                spot.scale = comb.scale * breath * (1.0 + 0.045 * p);
+                look(&mut spot, 2.0);
             }
             WinTab::Roots | WinTab::Windows => {}
         }
@@ -515,6 +627,46 @@ mod tests {
             assert!(last.abs() < 0.001, "{grid:?}");
         }
         assert_eq!(Grid::new(0, (1500.0, 700.0), (30.0, 30.0), 0.78).columns, 1);
+    }
+
+    #[test]
+    fn a_comb_has_a_cell_of_its_own_for_every_window() {
+        for count in 1..=60 {
+            let comb = Comb::new(count, (WIDE, BOTTOM - TOP), 0.66);
+            let cells: Vec<_> = (0..count).map(|n| comb.at(n)).collect();
+            for (n, (row, column)) in cells.iter().enumerate() {
+                assert!(
+                    *row < comb.rows as i32 && (0..comb.long(*row as usize) as i32).contains(column),
+                    "{comb:?} {n}"
+                );
+                assert!(!cells[..n].contains(&(*row, *column)), "{comb:?} {n}");
+                // The rows lie in the gaps of each other, and all is on the screen.
+                let (x, y) = comb.cell(*row, *column);
+                assert!(x.abs() + comb.half.0 < WIDE / 2.0 + 1.0, "{comb:?} {n}: {x}");
+                assert!(y.abs() + comb.half.1 < (BOTTOM - TOP) / 2.0 + 1.0, "{comb:?} {n}: {y}");
+                let off = (x - comb.cell(row + 1, *column).0).abs() / comb.half.0;
+                assert!((off - 1.0).abs() < 1e-3, "{comb:?} {n}: {off}");
+            }
+            // The card lies within its cell, corners and all.
+            let (w, h) = (CARD.0 * comb.scale / 2.0, CARD.1 * comb.scale / 2.0);
+            assert!(w < comb.half.0 && h < comb.half.1 * (1.0 - w / comb.half.0 / 2.0), "{comb:?}");
+        }
+        // Four, five and four rather than a last row that stands to one side.
+        assert!(!Comb::new(13, (WIDE, BOTTOM - TOP), 0.66).first);
+    }
+
+    #[test]
+    fn whatever_its_height_a_window_stands_on_its_shelf() {
+        for count in [1, 7, 30] {
+            let view = view(WinTab::Shelf, count);
+            for size in [(1600.0, 900.0), (900.0, 1900.0), (300.0, 200.0)] {
+                for n in 0..count {
+                    let pose = view.lay(n, Own::default(), card(size, ROOM));
+                    let floor = view.shelf(view.grid().row(n).0).0;
+                    assert!(((pose.y + pose.h / 2.0) / 2.0 - 413.0 - floor).abs() < 0.1, "{count} {n} {pose:?}");
+                }
+            }
+        }
     }
 
     /// With the four arrows one gets to every window.

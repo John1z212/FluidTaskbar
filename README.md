@@ -57,7 +57,7 @@ When nothing moves, the dock draws nothing.
 
 <p align="center"><img src="docs/images/alt-tab.webp" alt="Six of the styles for Alt+Tab: from the dock, fan, cover flow, Ferris wheel, clock face, black hole"></p>
 
-Your windows fan out, turn on a ring, float as drops, ride a Ferris wheel or swirl into a black hole, and the one you choose flies to its place. Fourteen styles for <kbd>Alt</kbd> + <kbd>Tab</kbd>, thirteen for <kbd>Win</kbd> + <kbd>Tab</kbd>, or keep those of Windows.
+Your windows fan out, turn on a ring, float as drops, ride a Ferris wheel or swirl into a black hole, and the one you choose flies to its place. Fifteen styles each for <kbd>Alt</kbd> + <kbd>Tab</kbd> and <kbd>Win</kbd> + <kbd>Tab</kbd>, or keep those of Windows.
 
 - Every window carries its icon and name. Point at one and a cross appears to close it.
 - A quick <kbd>Alt</kbd> + <kbd>Tab</kbd> switches at once; no style makes you wait.
@@ -97,7 +97,7 @@ Put them on the dock, keep them in the drawer, or switch them off.
 | Icons and text | Icon size and spacing, any font of the computer, marks of open apps, names, badges, previews |
 | Widgets | Each of the 39 on the dock, in the drawer, or off; drag to sort them into left, middle and right |
 | Motion | Four hover effects, four minimize effects, speed, bounce, less motion |
-| Alt+Tab, Win+Tab | One of 14 styles for the first and of 13 for the second, or those of Windows; how fast they move |
+| Alt+Tab, Win+Tab | One of 15 styles for each, or those of Windows; how fast they move |
 | System | Start with Windows, language (English or Vietnamese), what the Windows key opens, search with Everything, folders that must not be found |
 
 </details>

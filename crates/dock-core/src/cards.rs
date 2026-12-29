@@ -19,13 +19,14 @@ pub const LANDS: (f32, f32) = (90.0, 18.0);
 /// How far away the eye is.
 pub const EYE: f32 = 1700.0;
 /// More than so many are not seen at once: next to each other, in a ring, behind each other, in a
-/// row of drops, on a film, on a wheel.
+/// row of drops, on a film, on a wheel, on two wings.
 const FAN: usize = 9;
 const RING: usize = 9;
 const STACK: usize = 8;
 const DROPS: usize = 11;
 const FILM: usize = 5;
 const WHEEL: usize = 12;
+const WINGS: usize = 11;
 
 /// One card: its middle and its size on the screen, and how it is turned.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -415,8 +416,26 @@ impl Round {
                 let (dx, dy) = (a.cos() * wide * breath, a.sin() * tall);
                 (mix(x + dx, x, e), mix(y + dy, y, e), mix(scale, 0.56, e), 1.0, e * 20.0 - slot)
             }
+            AltTab::Wings => {
+                // One or two on each side hang in the middle of the wing.
+                let (side, long) = (r.signum(), half(WINGS).floor().max(1.0));
+                let (first, step) = if long < 3.0 { (0.5 / long, 1.0 / long) } else { (0.0, 1.0 / (long - 1.0)) };
+                let up = first + (r.abs() - 1.0).max(0.0) * step;
+                let (x, y) = self.wing(side, up);
+                tilted = side * mix(0.10, -0.26, up) * (1.0 - e);
+                (mix(x, 0.0, e), mix(y, -30.0, e), mix(1.22 / long.max(4.0), 0.62, e), ends(WINGS), e * 20.0 - r.abs())
+            }
         };
         Spot { x, y, scale, turned, tilted, tipped: 0.0, shared, alpha, near, depth }.pose(size, self.room)
+    }
+}
+
+impl Round {
+    /// A place on one of the two wings, `up` from 0 to 1 from its foot to its tip. They beat once
+    /// with every step.
+    pub fn wing(&self, side: f32, up: f32) -> (f32, f32) {
+        let beat = (self.turn * PI).sin().powi(2) * 46.0 + (self.time * 1.5).sin() * 7.0;
+        (side * (385.0 + 235.0 * (up * PI / 2.0).sin()), 205.0 - 480.0 * up + beat * up)
     }
 }
 

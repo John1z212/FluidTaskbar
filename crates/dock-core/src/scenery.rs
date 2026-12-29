@@ -8,7 +8,7 @@ use crate::{
     cards::{AXLE, EYE, FACE, Pose, Round, clear, film, mix, soft, unit},
     config::{AltTab, WinTab},
     geometry::Rect,
-    views::{Own, View, chance, corner, wall},
+    views::{MIDDLE, Own, View, chance, corner, wall},
 };
 
 type Point = (f32, f32);
@@ -42,7 +42,7 @@ impl Show {
             Self::Turns(AltTab::Flower) => Look { round: 30.0, ..plain },
             Self::Turns(_) => plain,
             Self::All(style) => {
-                let (wet, mirrored) = (style == WinTab::Water, style == WinTab::Theatre);
+                let (wet, mirrored) = (style == WinTab::Water, matches!(style, WinTab::Theatre | WinTab::Shelf));
                 Look { round: corner(style), dark: 0.0, wet, mirrored }
             }
         }
@@ -113,6 +113,9 @@ impl Dyes {
         to.map(|part| most * (1.0 - strong * (high - part) / wide.max(1e-3)))
     }
 }
+
+/// So many feathers has a wing.
+const FEATHERS: usize = 9;
 
 /// Makes triangles.
 pub struct Painter {
@@ -246,6 +249,47 @@ impl Painter {
             let there = 0.35 + 0.35 * (time * pace + n as f32 * 2.0).sin();
             self.disc((x, y), (half, half), rgb(colour, there));
         }
+    }
+}
+
+impl Round {
+    /// The upper edge of a wing, where its feathers grow: `up` from 0 at its foot to 1.
+    fn shoulder(&self, side: f32, up: f32) -> Point {
+        let (x, y) = bend([(95.0, 70.0), (120.0, -190.0), (290.0, -385.0), (600.0, -372.0)], up);
+        (side * x, y + (self.wing(side, up).1 - self.wing(side, 0.0).1 + 480.0 * up) * 0.6)
+    }
+
+    /// One feather, from the edge of the wing past where the cards are. `long`: how much of it.
+    fn feather(&self, side: f32, up: f32, long: f32, there: f32, to: &mut Painter) {
+        let from = self.shoulder(side, up);
+        let (x, y) = self.wing(side, up);
+        // The ends lie on a wide bow around the cards. A wing opens like a fan.
+        let end = (x + side * mix(20.0, 190.0, up.sqrt()), y + mix(150.0, 5.0, up));
+        let end = (mix(from.0, end.0, long * to.alpha), mix(from.1, end.1, long * to.alpha));
+        let (dx, dy) = (end.0 - from.0, end.1 - from.1);
+        let far = dx.hypot(dy).max(1.0);
+        // Straight up from it, on either side.
+        let (nx, ny) = (dy / far * side, -dx / far * side);
+        let bow = far * 0.13;
+        let pull = |q: f32| (from.0 + dx * q + nx * bow, from.1 + dy * q + ny * bow);
+        let axis = [from, pull(0.35), pull(0.75), end];
+        const STEPS: usize = 18;
+        let edge = |by: f32| -> Vec<Point> {
+            let at = |n: usize| {
+                // More of them where it is round.
+                let q = 1.0 - (1.0 - n as f32 / STEPS as f32).powi(2);
+                let (x, y) = bend(axis, q);
+                let wide = mix(1.5, 47.0, soft(clear(q * 1.7))) * (1.0 - q.powi(7)).max(0.0).sqrt() * by;
+                (x + nx * wide, y + ny * wide)
+            };
+            (0..=STEPS).map(at).collect()
+        };
+        let (above, below) = (edge(1.0), edge(-1.0));
+        to.between(&above, &below, Fill::Plain, |n| rgb(0xA6DDEA, mix(0.10, 0.34, n as f32 / STEPS as f32) * there));
+        to.line(&above, 1.8, rgb(0xE6FDFF, 0.62 * there));
+        to.line(&below, 1.2, rgb(0xE6FDFF, 0.30 * there));
+        let quill: Vec<Point> = (0..=8).map(|n| bend(axis, n as f32 / 8.0 * 0.93)).collect();
+        to.line(&quill, 1.0, rgb(0xE6FDFF, 0.28 * there));
     }
 }
 
@@ -387,6 +431,20 @@ impl Round {
                 }
                 to.disc(at, (262.0, 174.0), rgb(0x000000, 1.0));
                 to.ring(at, (262.0, 174.0), 5.0, rgb(0xFFD9A0, 1.0));
+            }
+            AltTab::Wings => {
+                for side in [-1.0, 1.0] {
+                    to.glow((side * 400.0, -60.0), (460.0, 420.0), rgb(0x7FD6EA, 0.30));
+                    // Long feathers, and short ones over them where they grow.
+                    for (count, long, there) in [(FEATHERS, 1.0, 1.0), (FEATHERS - 3, 0.52, 0.8)] {
+                        for n in 0..count {
+                            self.feather(side, n as f32 / (count - 1) as f32, long, there, to);
+                        }
+                    }
+                    let edge: Vec<Point> = (0..=24).map(|n| self.shoulder(side, n as f32 / 24.0)).collect();
+                    to.line(&edge, 9.0, rgb(0x9FDDEB, 0.30));
+                    to.line(&edge, 2.6, rgb(0xF2FEFF, 0.85));
+                }
             }
             _ => {}
         }
@@ -538,22 +596,142 @@ impl View {
                     below.glow((x, y), (w * 0.75, h * 0.85), rgb(0x9FE9FF, 0.22 + 0.3 * own.pick));
                 }
             }
+            WinTab::Shelf => {
+                let grid = self.grid();
+                // They grow out of the middle.
+                let long = (grid.columns as f32 * grid.step.0 / 2.0 + 46.0).min(785.0) * mix(0.55, 1.0, below.alpha);
+                for row in 0..grid.rows {
+                    let (floor, deep) = self.shelf(row);
+                    let (back, front) = (floor - deep * 0.28, floor + deep);
+                    let (narrow, thick) = (long - deep * 0.7, (deep * 0.13).max(4.0));
+                    let there = |n: usize| rgb(0xA6DDEA, if n == 0 { 0.10 } else { 0.34 });
+                    below.between(
+                        &[(-narrow, back), (-long, front)],
+                        &[(narrow, back), (long, front)],
+                        Fill::Plain,
+                        there,
+                    );
+                    below.line(&[(-narrow, back), (narrow, back)], 1.2, rgb(0xE6FDFF, 0.30));
+                    for side in [-1.0, 1.0] {
+                        below.line(&[(side * narrow, back), (side * long, front)], 1.2, rgb(0xE6FDFF, 0.40));
+                    }
+                    // The edge of the glass, with the light in it, and what it throws below.
+                    let ends = |y: f32| [(-long, y), (long, y)];
+                    let edge = |to: &mut Painter, from: f32, till: f32, first: f32, last: f32, colour: u32| {
+                        let ([a, b], [c, d]) = (ends(from), ends(till));
+                        let there = |n: usize| rgb(colour, if n == 0 { first } else { last });
+                        to.between(&[a, c], &[b, d], Fill::Plain, there);
+                    };
+                    edge(above, front + thick, front + thick + deep * 0.4, 0.28, 0.0, 0x00161C);
+                    edge(above, front, front + thick, 0.62, 0.34, 0x8FD0DF);
+                    above.line(&ends(front), 1.8, rgb(0xF2FEFF, 0.95));
+                }
+                for (n, (pose, own)) in cards.iter().enumerate() {
+                    if own.pick > 0.0 && n < self.count {
+                        let ((x, _), w, _) = at(below, pose);
+                        let (floor, deep) = self.shelf(grid.row(n).0);
+                        let there = own.pick.min(1.0) * pose.alpha;
+                        below.glow((x, floor + deep * 0.35), (w * 0.72, deep * 1.1), rgb(0x9FF0FF, 0.8 * there));
+                        above.glow((x, floor + deep), (w * 0.60, deep * 0.22), rgb(0xBFF6FF, there));
+                    }
+                }
+            }
+            WinTab::Comb => {
+                let comb = self.comb();
+                let (w, h) = comb.half;
+                let cell = |(x, y): Point, by: f32| cell((x, y), (w * by, h * by));
+                // The rest of the comb is empty.
+                let [l, top, r, b] = below.edges;
+                let middle = MIDDLE;
+                let (rows, columns) = (((b - top) / h / 1.5) as i32 + 2, ((r - l) / w / 2.0) as i32 + 2);
+                let used: Vec<_> = (0..cards.len()).map(|n| comb.at(n)).collect();
+                for row in -rows / 2..=comb.rows as i32 + rows / 2 {
+                    for column in -columns / 2..=comb.columns as i32 + columns / 2 {
+                        let (x, y) = comb.cell(row, column);
+                        let far = (x / r).hypot(y / (b - top) * 1.7);
+                        // Nobody sees those beyond the edges of the screen.
+                        let seen = x + w > l && x - w < r && y + middle + h > top && y + middle - h < b;
+                        if seen && far < 1.15 && !used.contains(&(row, column)) {
+                            let there = 0.30 * (1.15 - far);
+                            let (left, right) = cell((x, y + middle), 0.965);
+                            below.between(&left, &right, Fill::Plain, |_| rgb(0x8FD0DF, there * 0.35));
+                            below.line(&around(left, right), 1.4, rgb(0xDFFAFF, there * 1.6));
+                        }
+                    }
+                }
+                for (pose, own) in cards {
+                    let ((x, y), ..) = at(below, pose);
+                    let p = own.pick.clamp(0.0, 1.0);
+                    let breath = 1.0 + 0.014 * (t * 1.5 + x * 0.004 + (y - middle) * 0.006).sin();
+                    let there = pose.alpha;
+                    if p > 0.0 {
+                        below.glow((x, y), (w * 1.5, h * 1.5), rgb(0x9FF0FF, 0.75 * p * there));
+                    }
+                    let (left, right) = cell((x, y), 0.965 * breath * (1.0 + 0.04 * p));
+                    let last = left.len() as f32 - 1.0;
+                    below.between(&left, &right, Fill::Plain, |n| {
+                        rgb(0xA6DDEA, mix(0.44, 0.16, n as f32 / last) * (1.0 + 0.4 * p) * there)
+                    });
+                    below.line(&around(left, right), 2.0 + 2.2 * p, rgb(0xE6FDFF, (0.62 + 0.38 * p) * there));
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// A cell of a comb: its left side and its right one, from the top to the bottom. The corners are
+/// a little round.
+fn cell((x, y): Point, (w, h): Point) -> (Vec<Point>, Vec<Point>) {
+    let ends = [(0.0, -h), (w, -h / 2.0), (w, h / 2.0), (0.0, h)];
+    let towards = |a: Point, b: Point, by: f32| (mix(a.0, b.0, by), mix(a.1, b.1, by));
+    // Nobody sees more on a small one.
+    let steps = if h > 130.0 { 6 } else { 3 };
+    let mut side = Vec::new();
+    for n in 0..4 {
+        let here = ends[n];
+        // The next corner at each side; of the top and the foot one lies on the other half.
+        let before = if n == 0 { (-w, -h / 2.0) } else { ends[n - 1] };
+        let after = if n == 3 { (-w, h / 2.0) } else { ends[n + 1] };
+        let (from, to) = (towards(here, before, 0.14), towards(here, after, 0.14));
+        for step in 0..=steps {
+            let point = bend([from, towards(from, here, 0.6), towards(to, here, 0.6), to], step as f32 / steps as f32);
+            if point.0 >= -1e-3 {
+                side.push(point);
+            }
+        }
+    }
+    let at = |by: f32| side.iter().map(|(a, b)| (x + a * by, y + b)).collect();
+    (at(-1.0), at(1.0))
+}
+
+/// All around it, and a little on, so that its ends meet.
+fn around(left: Vec<Point>, right: Vec<Point>) -> Vec<Point> {
+    let mut all = right;
+    all.extend(left.into_iter().rev().skip(1));
+    let next = all.get(1).copied();
+    all.extend(next);
+    all
 }
 
 /// Whether there is anything around the cards that moves by itself.
 fn lives(style: WinTab) -> bool {
     !matches!(
         style,
-        WinTab::Desk | WinTab::Theatre | WinTab::Dome | WinTab::Tiles | WinTab::Hall | WinTab::Lens | WinTab::Windows
+        WinTab::Desk
+            | WinTab::Theatre
+            | WinTab::Dome
+            | WinTab::Tiles
+            | WinTab::Hall
+            | WinTab::Lens
+            | WinTab::Shelf
+            | WinTab::Windows
     )
 }
 
 /// The same for the cards one goes through.
 fn stirs(style: AltTab) -> bool {
-    matches!(style, AltTab::Wheel | AltTab::Waves | AltTab::Flower | AltTab::Hole)
+    matches!(style, AltTab::Wheel | AltTab::Waves | AltTab::Flower | AltTab::Hole | AltTab::Wings)
 }
 
 #[cfg(test)]
