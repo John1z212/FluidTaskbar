@@ -148,6 +148,7 @@ impl Capture {
         let mut worker = Worker {
             shared: shared.clone(),
             viewer: device.clone(),
+            device: None,
             monitor: monitor.0 as isize,
             dock: dock.iter().map(|window| window.0 as isize).collect(),
             below: None,
@@ -201,6 +202,9 @@ struct Worker {
     shared: Arc<Shared>,
     /// Where the pictures are used.
     viewer: Device,
+    /// The one of the last session. Each Alt+Tab opens two, and drivers keep something for good of every
+    /// device that draws.
+    device: Option<Device>,
     monitor: isize,
     dock: Vec<isize>,
     /// Sees the screen without the dock, while everybody else sees the dock.
@@ -221,9 +225,17 @@ impl Worker {
                 self.health.opened().into_iter().for_each(|event| self.tell(event));
                 self.follow(session, region, swept)
             });
-            let Err(e) = result else { continue };
-            // It may be the reason, and a new one costs little.
-            self.below = None;
+            let Err(e) = result else {
+                // The textures of that session go now, and not with the next one.
+                if let Some(device) = &self.device {
+                    // SAFETY: A plain call on a live object of this thread.
+                    unsafe { device.ctx.Flush() };
+                    device.trim();
+                }
+                continue;
+            };
+            // They may be the reason, and new ones cost little.
+            (self.below, self.device) = (None, None);
             // Windows ends a duplication for harmless reasons too, such as a new display mode.
             // One that worked is worth another try at once.
             if self.health.live && opened.elapsed() > SETTLED {
@@ -250,7 +262,17 @@ impl Worker {
             self.below = Some(Below::new(&self.dock).inspect_err(|_| self.count_unhelped())?);
         }
         // Without the helper there is no other way to see.
-        Session::open(&self.viewer, self.monitor, region, !swept || self.below.is_none())
+        let helped = self.below.is_some();
+        // A new one each time: as long as one lives that has followed the screen, Windows goes on
+        // making its copies, which is half as much work again for the card.
+        let eyes = (!swept || !helped).then(|| self.viewer.sibling()).transpose()?;
+        let device = match (&eyes, &self.device) {
+            // The pictures of the screen are on that one.
+            (Some(eyes), _) if !helped => eyes.clone(),
+            (_, Some(device)) => device.clone(),
+            _ => self.device.insert(self.viewer.sibling()?).clone(),
+        };
+        Session::open(eyes, device, &self.viewer, self.monitor, region)
     }
 
     /// The helper could not start or see. Without it the dock itself would be in
@@ -339,11 +361,13 @@ impl Worker {
 
 /// One open duplication and the textures it fills.
 struct Session {
-    /// A device of its own: while it waits for the screen to change, Windows keeps it locked,
+    /// Not that of the viewer: while it waits for the screen to change, Windows keeps it locked,
     /// and whoever draws with it would have to wait too.
     device: Device,
     /// `None` if it only asks what lies below the dock.
     output: Option<IDXGIOutputDuplication>,
+    /// What that belongs to.
+    eyes: Option<Device>,
     /// The region, measured from the monitor's corner.
     region: Rect,
     picture: ID3D11Texture2D,
@@ -361,8 +385,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(viewer: &Device, monitor: isize, region: Rect, follows: bool) -> Result<Self> {
-        let device = viewer.sibling()?;
+    fn open(eyes: Option<Device>, device: Device, viewer: &Device, monitor: isize, region: Rect) -> Result<Self> {
         // SAFETY: Plain calls on live objects.
         let (about, output) = unsafe {
             let adapter = device.d3d.cast::<IDXGIDevice>()?.GetAdapter()?;
@@ -374,8 +397,8 @@ impl Session {
             return Err(E_NOTIMPL.into());
         }
         // SAFETY: As above.
-        let follow = || unsafe { output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device.d3d) };
-        let output = follows.then(follow).transpose()?;
+        let follow = |eyes: &Device| unsafe { output.cast::<IDXGIOutput1>()?.DuplicateOutput(&eyes.d3d) };
+        let output = eyes.as_ref().map(follow).transpose()?;
         let (x, y) = (about.DesktopCoordinates.left, about.DesktopCoordinates.top);
         let size = (region.width() as u32, region.height() as u32);
         let print_size = ((size.0 >> PRINT_LEVEL).max(1), (size.1 >> PRINT_LEVEL).max(1));
@@ -389,6 +412,7 @@ impl Session {
         })?;
         Ok(Self {
             output,
+            eyes,
             region: Rect { l: region.l - x, t: region.t - y, r: region.r - x, b: region.b - y },
             mips: device.view(&picture)?,
             picture,
@@ -506,6 +530,13 @@ impl Drop for Session {
         if let Some(output) = self.output.as_ref().filter(|_| self.held) {
             // SAFETY: A frame is held, so it can be given back.
             let _ = unsafe { output.ReleaseFrame() };
+        }
+        self.output = None;
+        if let Some(eyes) = &self.eyes {
+            // Of a device that goes without this the Intel driver keeps 75 KB for good.
+            // SAFETY: A plain call on a live object of this thread.
+            unsafe { eyes.ctx.Flush() };
+            eyes.trim();
         }
     }
 }

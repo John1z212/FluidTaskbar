@@ -34,7 +34,7 @@ const AROUND: f32 = 62.0;
 const BUSY: f32 = 0.6;
 /// So many frames one after the other tell that.
 const FRAMES: u32 = 24;
-/// Each time so much less, and never less than the least.
+/// Then at least so much less, and never less than the least.
 const FEWER: f32 = 0.75;
 const FEWEST: f32 = 0.5;
 /// Cards that together are more than so many times as large as the screen lie on top of each other.
@@ -251,7 +251,9 @@ impl CardStage {
         self.slow = if self.takes > beat.as_secs_f32() * 1000.0 * BUSY { self.slow + 1 } else { 0 };
         let less = self.slow > FRAMES && detail() > FEWEST;
         if less {
-            DETAIL.store(((detail() * FEWER).max(FEWEST) * 1000.0) as u32, Relaxed);
+            // As much as it can do, at once: each step on the way there would be more slow frames.
+            let fits = (beat.as_secs_f32() * 1000.0 * BUSY * 0.9 / self.takes).sqrt().min(FEWER);
+            DETAIL.store(((detail() * fits).max(FEWEST) * 1000.0) as u32, Relaxed);
             (self.slow, self.takes) = (0, 0.0);
         }
         less
@@ -764,11 +766,21 @@ mod tests {
         stage.show(&[View { unit: 0.5, scale: 1.0, ..View::default() }], beat).unwrap();
         stage.show(&[View { unit: 0.5, scale: 1.0, ..View::default() }], beat).unwrap();
         // It is drawn smaller once it was too much for a while, and only so much smaller.
-        let mut less = 0;
-        for _ in 0..FRAMES * 20 {
-            less += u32::from(stage.is_slow(Some(50.0), beat));
-        }
-        assert_eq!((less, detail()), (3, FEWEST));
+        let mut less = |ms| {
+            DETAIL.store(1000, Relaxed);
+            let times = (0..FRAMES * 20).filter(|_| stage.is_slow(Some(ms), beat)).count();
+            (times.min(1), detail())
+        };
+        assert_eq!([less(3.0), less(50.0)], [(0, 1.0), (1, FEWEST)]);
+        // Half the pixels are enough for a card that takes twice as long as it may.
+        let at_once = |stage: &mut CardStage| {
+            DETAIL.store(1000, Relaxed);
+            (stage.takes, stage.slow) = (7.2, FRAMES);
+            assert!(stage.is_slow(Some(7.2), beat));
+            detail()
+        };
+        assert!((at_once(&mut stage) - 0.67).abs() < 0.01);
+        DETAIL.store((FEWEST * 1000.0) as u32, Relaxed);
         let card = plain(flat(), Some(&picture), 0.0);
         stage.surface.resize(stage.size()).unwrap();
         stage.show(&[View { cards: &[card], unit: 0.5, scale: 1.0, ..View::default() }], beat).unwrap();

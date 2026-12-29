@@ -4,6 +4,8 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     mem::{replace, size_of},
+    sync::mpsc::{Receiver, Sender, channel},
+    thread,
 };
 
 use dock_core::{WindowId, geometry::Rect};
@@ -98,6 +100,28 @@ impl Picture {
         // SAFETY: Fails if either window is gone.
         unsafe { DwmRegisterThumbnail(hwnd(host), hwnd(window)) }.ok().map(|id| Self(id, false))
     }
+
+    fn put(&mut self, place: &Place) {
+        let there = place.rect.intersects(place.cut);
+        let was = replace(&mut self.1, there && place.rect.within(place.cut) != place.rect);
+        // SAFETY: A live picture.
+        let size = (was || self.1).then(|| unsafe { DwmQueryThumbnailSourceSize(self.0) }.ok()).flatten();
+        let (from, to) = place.seen(size.unwrap_or_default());
+        let mut flags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
+        if size.is_some() {
+            flags |= DWM_TNP_RECTSOURCE;
+        }
+        let about = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: flags,
+            rcDestination: to,
+            rcSource: from,
+            opacity: (place.alpha.clamp(0.0, 1.0) * 255.0) as u8,
+            fVisible: there.into(),
+            ..Default::default()
+        };
+        // SAFETY: A live picture and valid properties.
+        let _ = unsafe { DwmUpdateThumbnailProperties(self.0, &about) };
+    }
 }
 
 impl Drop for Picture {
@@ -163,26 +187,36 @@ impl Thumbnails {
 
     /// Shows this one, too.
     pub fn put(&mut self, mut picture: Picture, place: Place) {
-        let there = place.rect.intersects(place.cut);
-        let was = replace(&mut picture.1, there && place.rect.within(place.cut) != place.rect);
-        // SAFETY: A live picture.
-        let size = (was || picture.1).then(|| unsafe { DwmQueryThumbnailSourceSize(picture.0) }.ok()).flatten();
-        let (from, to) = place.seen(size.unwrap_or_default());
-        let mut flags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
-        if size.is_some() {
-            flags |= DWM_TNP_RECTSOURCE;
-        }
-        let about = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: flags,
-            rcDestination: to,
-            rcSource: from,
-            opacity: (place.alpha.clamp(0.0, 1.0) * 255.0) as u8,
-            fVisible: there.into(),
-            ..Default::default()
-        };
-        // SAFETY: A live picture and valid properties.
-        let _ = unsafe { DwmUpdateThumbnailProperties(picture.0, &about) };
+        picture.put(&place);
         self.shown.insert(place.window, (picture, place));
+    }
+}
+
+/// The picture of one window, for somebody who must never wait: while windows come to the front,
+/// Windows takes up to two frames for each thing it is asked to do with one.
+pub struct Live(Sender<Place>);
+
+impl Live {
+    /// `None` if there is no thread for it.
+    pub fn new(host: WindowId, window: WindowId) -> Option<Self> {
+        let (put, places) = channel();
+        let show = move || Self::follow(host, window, &places);
+        thread::Builder::new().name("live picture".into()).spawn(show).ok().map(|_| Self(put))
+    }
+
+    fn follow(host: WindowId, window: WindowId, places: &Receiver<Place>) {
+        // Before anybody wants to see it, as that takes the longest.
+        let Some(mut picture) = Picture::new(host, window) else { return };
+        while let Ok(place) = places.recv() {
+            // Only where it is by now counts.
+            picture.put(&places.try_iter().last().unwrap_or(place));
+        }
+    }
+
+    /// Shows it here from now on, or as soon as Windows has it.
+    pub fn put(&self, place: Place) {
+        // Without the thread there is no picture, as of a window that is gone.
+        let _ = self.0.send(place);
     }
 }
 
@@ -246,6 +280,25 @@ mod tests {
         assert_eq!(none, None);
         let (w, h) = some.unwrap();
         assert!((350.0..=400.0).contains(&w) && (270.0..=300.0).contains(&h), "{w} x {h}");
+    }
+
+    #[test]
+    fn a_live_picture_goes_with_whoever_wanted_it() {
+        let (host, of) = (minimised((300, 200), false), minimised((400, 300), true));
+        let (at, window) = (host.0 as WindowId, of.0 as WindowId);
+        let (put, places) = channel();
+        let follows = thread::spawn(move || Live::follow(at, window, &places));
+        for r in [10, 50, 100] {
+            put.send(Place::whole(window, Rect { l: 0, t: 0, r, b: 75 })).unwrap();
+        }
+        assert!(!follows.is_finished());
+        drop(put);
+        follows.join().unwrap();
+        // One of a window that is gone says nothing, and whoever moves it does not notice.
+        // SAFETY: Both belong to this thread.
+        [host, of].into_iter().for_each(|window| unsafe { DestroyWindow(window) }.unwrap());
+        let gone = Live::new(at, window).unwrap();
+        gone.put(Place::whole(window, Rect { l: 0, t: 0, r: 100, b: 75 }));
     }
 
     #[test]

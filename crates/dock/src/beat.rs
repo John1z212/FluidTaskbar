@@ -30,8 +30,27 @@ pub struct Beat {
     last: Option<Instant>,
 }
 
+/// This thread goes before others that are ready to run, and at full speed also on battery: it does
+/// little, and each time it comes too late the screen stands still for a beat.
+fn go_first() {
+    let full_speed = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    let size = size_of_val(&full_speed) as u32;
+    // SAFETY: Concerns only this thread; the value has the size given. Where it is refused the thread
+    // waits in line as before.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, (&raw const full_speed).cast(), size);
+    }
+}
+
 impl Beat {
+    /// For the thread that draws.
     pub fn new() -> Self {
+        go_first();
         let how = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
         // SAFETY: The new handle is owned here and closed once.
         let timer =

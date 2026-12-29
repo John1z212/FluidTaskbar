@@ -580,8 +580,7 @@ impl Bar {
                     let frost = content.config.options[Slider::Frost];
                     self.glass.prepare(&picture, frost, self.layout.scale)?;
                     if replace(&mut self.shrinks, false) {
-                        drop(picture);
-                        self.device.trim();
+                        self.trim_due = true;
                     }
                     self.dirty = true;
                 }
@@ -828,7 +827,7 @@ impl Bar {
 
     /// Whether nothing is held any more that only an open bubble needs.
     pub fn is_settled(&self) -> bool {
-        self.region_due.is_none() && !self.shrinks
+        self.region_due.is_none() && !self.shrinks && !self.trim_due
     }
 
     /// Moves everything on to now and draws it. `beat` is the time between two frames.
@@ -855,9 +854,6 @@ impl Bar {
             self.panel.hide();
             content.rest_start(&mut self.sprites);
             self.trim_due = true;
-            if self.view != self.layout.view {
-                self.see(self.layout.view)?;
-            }
         }
         self.set_moving(moving);
         self.last = moving.then_some(now);
@@ -868,14 +864,24 @@ impl Bar {
         if !moving {
             content.keep_texts(&mut self.sprites);
             self.sprites.tidy(content.shown());
-            if std::mem::take(&mut self.trim_due) {
-                self.device.trim();
-            }
-            if let Some(region) = self.region_due {
-                self.look_at(region, content)?;
-            }
         }
         Ok(Frame { interval, drawn })
+    }
+
+    /// Gives back what nothing needs any more. Each step takes longer than a frame, on a weak
+    /// graphics card much longer, so this waits until nothing moves on the whole screen.
+    pub fn tidy(&mut self, content: &Content) -> Result<()> {
+        if self.panel.at.is_none() && self.view != self.layout.view {
+            // The rest once that is drawn.
+            return self.see(self.layout.view);
+        }
+        if let Some(region) = self.region_due {
+            self.look_at(region, content)?;
+        }
+        if replace(&mut self.trim_due, false) {
+            self.device.trim();
+        }
+        Ok(())
     }
 
     /// What the cards are called, as they show it. `None`: they do without.

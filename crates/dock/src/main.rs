@@ -41,6 +41,7 @@ use dock_system::{
     home::be_test_copy,
     icons, log,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -65,5 +66,9 @@ fn main() -> ExitCode {
         println!("{e}");
         log!("dock: stopped: {e}");
     }
+    // The threads that wait for a moment of rest have to run once more to end. On a busy computer that
+    // took up to ten seconds, and a dock started meanwhile would think that one is running already.
+    // SAFETY: Concerns only this process, which is at its end.
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
     if done.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

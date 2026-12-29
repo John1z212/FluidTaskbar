@@ -23,7 +23,7 @@ use dock_system::{
     actions::{is_maximised, pointer},
     gpu::Device,
     log,
-    thumbnails::{Place, Thumbnails},
+    thumbnails::{Live, Place},
     window_list::seen_at,
     window_picture,
 };
@@ -133,8 +133,7 @@ enum Come {
 }
 
 pub struct Deck {
-    // Both need the pane, so they go first.
-    live: Thumbnails,
+    // Needs the pane, so it goes first.
     stage: CardStage,
     pane: Pane,
     /// What the pane covers.
@@ -178,6 +177,8 @@ pub struct Deck {
     /// The one that flies to its place, if any, once nobody chooses any more.
     leaves: Option<Option<WindowId>>,
     drawn: bool,
+    /// The live picture of that one.
+    lent: Option<Live>,
     /// Others were in the air already, so nothing has to be waited for.
     again: bool,
     /// How much of the desktop was seen before anything was drawn.
@@ -229,21 +230,19 @@ impl Deck {
         let (time, spin, eye) =
             old.as_ref().map_or(Default::default(), |old| (old.time, old.spin, old.eye.map(|eye| eye.x)));
         let (mut known, stage) = match old.filter(fits) {
-            Some(Self { cards, stage, pane, live, .. }) => (cards, Some((stage, pane, live))),
+            Some(Self { cards, stage, pane, .. }) => (cards, Some((stage, pane))),
             None => (Vec::new(), None),
         };
         let again = stage.is_some();
         let bare = bare.unwrap_or(0.0);
-        let (stage, pane, mut live) = match stage {
+        let (stage, pane) = match stage {
             Some(all) => all,
             None => {
                 let pane = Pane::new()?;
                 let stage = CardStage::new(table.device, pane.0, place)?;
-                let live = Thumbnails::new(pane.0);
-                (stage, pane, live)
+                (stage, pane)
             }
         };
-        live.show(&[]);
         pane.put(place, table.under)?;
         pane.catch(true);
         let cards = windows.iter().enumerate().map(|(n, &(window, size))| {
@@ -291,7 +290,6 @@ impl Deck {
         let mut turn = Spring::new(at.saturating_sub(1) as f32 * ALL, TURNS.0, TURNS.1);
         turn.target = at as f32 * ALL;
         let mut deck = Self {
-            live,
             stage,
             pane,
             place,
@@ -322,6 +320,7 @@ impl Deck {
             spin,
             leaves: None,
             drawn: false,
+            lent: None,
             again,
             bare,
             hovered: None,
@@ -471,6 +470,10 @@ impl Deck {
         (self.open.k, self.open.c, self.open.target) = (k, c, 0.0);
         for card in &mut self.cards {
             (card.home, card.fills) = (seen_at(card.window), is_maximised(card.window));
+        }
+        if let (Some(window), Show::Turns(_)) = (window, self.show) {
+            // Without it the picture of the card is seen to the end.
+            self.lent = Live::new(self.pane.0.0 as WindowId, window);
         }
     }
 
@@ -879,7 +882,8 @@ impl Deck {
             let [l, t, r, b] = edges.map(|edge| edge as i32);
             let rect = Rect { l, t, r, b };
             let alpha = (1.0 - open / LIVE) * 1.4;
-            self.live.show(&[Place { alpha: alpha.min(1.0), ..Place::whole(window, rect) }]);
+            let place = Place { alpha: alpha.min(1.0), ..Place::whole(window, rect) };
+            self.lent.iter().for_each(|lent| lent.put(place));
         }
     }
 

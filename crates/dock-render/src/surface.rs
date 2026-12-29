@@ -185,7 +185,7 @@ pub(crate) struct Pen<N> {
 }
 
 impl<N: Copy> Pen<N> {
-    pub fn new(device: &Device, corner: &[u8], colour: &[u8], reads: Reads) -> Result<Self> {
+    pub fn new(device: &Device, corner: &'static [u8], colour: &'static [u8], reads: Reads) -> Result<Self> {
         let over = matches!(reads, Reads::Over | Reads::Laid);
         let around = if reads == Reads::Over { D3D11_TEXTURE_ADDRESS_BORDER } else { D3D11_TEXTURE_ADDRESS_MIRROR };
         let sampler = D3D11_SAMPLER_DESC {
@@ -222,8 +222,8 @@ impl<N: Copy> Pen<N> {
         // SAFETY: The code was compiled for this, every description and output is valid.
         unsafe {
             Ok(Self {
-                corner: made(|out| d3d.CreateVertexShader(corner, None, Some(out)))?,
-                colour: made(|out| d3d.CreatePixelShader(colour, None, Some(out)))?,
+                corner: device.shader(corner, |out| d3d.CreateVertexShader(corner, None, Some(out)))?,
+                colour: device.shader(colour, |out| d3d.CreatePixelShader(colour, None, Some(out)))?,
                 numbers: device.constants::<N>()?,
                 sampler: made(|out| d3d.CreateSamplerState(&sampler, Some(out)))?,
                 raster: made(|out| d3d.CreateRasterizerState(&raster, Some(out)))?,
@@ -268,5 +268,20 @@ impl<N: Copy> Pen<N> {
         self.take(view, clip, pictures);
         // SAFETY: Everything it needs was just set.
         unsafe { self.device.ctx.Draw(corners, 0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::help::device;
+
+    #[test]
+    fn a_shader_is_made_only_once_for_each_device() {
+        let pen = |device| Pen::<[f32; 4]>::new(device, code!("card_corner"), code!("card"), Reads::Laid).unwrap();
+        let (one, other) = (device(), device());
+        let (first, again, elsewhere) = (pen(&one), pen(&one.clone()), pen(&other));
+        assert!(first.corner == again.corner && first.colour == again.colour);
+        assert!(first.corner != elsewhere.corner && first.colour != elsewhere.colour);
     }
 }

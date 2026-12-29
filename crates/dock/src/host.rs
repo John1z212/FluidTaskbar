@@ -1299,9 +1299,12 @@ impl Host {
             }
         }
         // After the last frame, or it would wait until something happens.
-        if away || !bar.wants_frame() {
+        if (away || !bar.wants_frame()) && !self.flights.any() && !self.stage.any() {
             self.flights.tidy(bar.device());
             self.stage.tidy(bar.device());
+            if !away {
+                bar.tidy(content)?;
+            }
         }
         Ok(())
     }

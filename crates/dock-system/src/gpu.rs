@@ -1,7 +1,11 @@
 //! The graphics card and the pictures on it, shared by whoever makes them and whoever
 //! draws them.
 
-use std::mem::{size_of, size_of_val};
+use std::{
+    collections::HashMap,
+    mem::{size_of, size_of_val},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use dock_core::geometry::Rect;
 use windows::{
@@ -103,9 +107,27 @@ pub struct Device {
     pub ctx: ID3D11DeviceContext1,
     /// The processor draws, as there is no card or no driver for it.
     pub is_slow: bool,
+    /// What was made of the code at this place, see `shader`.
+    shaders: Arc<Mutex<HashMap<usize, ID3D11DeviceChild>>>,
 }
 
 impl Device {
+    /// What `make` makes of this code, only once for each device: a driver keeps something of every
+    /// shader for good, and that was up to 250 KB for each Alt+Tab.
+    pub fn shader<T: Interface>(
+        &self,
+        code: &'static [u8],
+        make: impl FnOnce(&mut Option<T>) -> Result<()>,
+    ) -> Result<T> {
+        let mut all = self.shaders.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = all.get(&code.as_ptr().addr()) {
+            return known.cast();
+        }
+        let new = made(make)?;
+        all.insert(code.as_ptr().addr(), new.cast()?);
+        Ok(new)
+    }
+
     /// On the card that drives `monitor`: that one is awake anyway, and nothing has to be
     /// copied between cards. Otherwise the most frugal one.
     pub fn for_monitor(monitor: HMONITOR) -> Result<Self> {
@@ -128,7 +150,7 @@ impl Device {
             unsafe { D3D11CreateDevice(adapter, kind, none, FLAGS, Some(levels), D3D11_SDK_VERSION, d3d, None, ctx) }
         })?;
         let is_slow = adapter.is_none_or(pretends);
-        Ok(Self { d3d, ctx: ctx.ok_or(E_POINTER)?.cast()?, is_slow })
+        Ok(Self { d3d, ctx: ctx.ok_or(E_POINTER)?.cast()?, is_slow, shaders: Arc::default() })
     }
 
     /// Gives back what the driver keeps ready for the next pictures. For moments of rest.
