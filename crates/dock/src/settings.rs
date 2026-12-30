@@ -173,6 +173,21 @@ fn known<T: Copy + PartialEq + 'static>(
     all.iter().map(one).collect()
 }
 
+/// Changes whether the dock starts with Windows, and has the settings show how it is then. Away from the
+/// main loop, as Windows takes longer than a frame for it.
+pub fn know_start(change: impl FnOnce(&Autostart) -> windows::core::Result<()> + Send + 'static) {
+    aside("start with windows", move || {
+        let Some(entry) = Autostart::new() else { return };
+        if let Err(e) = change(&entry) {
+            log!("dock: starting with Windows could not be changed: {e}");
+        }
+        let on = entry.is_on();
+        later(move |content| {
+            content.wants.page |= content.settings.starts.replace(on) != Some(on);
+        });
+    });
+}
+
 /// Everything as it was at first, but what is pinned, where one lives and the kept look.
 fn reset(config: &mut Config) {
     let fresh = Config::fresh(config.speech);
@@ -183,7 +198,8 @@ fn reset(config: &mut Config) {
 
 impl Content {
     pub fn open_settings(&mut self) -> Then {
-        let starts = Autostart::new().map(|entry| entry.is_on());
+        let starts = self.settings.starts;
+        know_start(|_| Ok(()));
         (self.settings, self.panels.open) = (Settings { starts, ..Settings::default() }, Some(Panel::Settings));
         self.panels.stop_waiting();
         Then::Stay
@@ -267,12 +283,8 @@ impl Content {
 
     fn start_with_windows(&mut self, on: bool) {
         self.settings.asks = false;
-        if let Some(entry) = Autostart::new() {
-            if let Err(e) = entry.set(on) {
-                log!("dock: starting with Windows could not be changed: {e}");
-            }
-            self.settings.starts = Some(entry.is_on());
-        }
+        self.settings.starts = Some(on);
+        know_start(move |entry| entry.set(on));
     }
 
     /// Goes on with mixing a colour.

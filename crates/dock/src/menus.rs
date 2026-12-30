@@ -16,7 +16,8 @@ use dock_core::{
 use dock_render::Align;
 use dock_system::{
     actions::{
-        close, command, end, open, open_as_admin, press_thumb, press_windows, run_task, show_in_folder, touch_keyboard,
+        close, command, end, obeys, open, open_as_admin, press_thumb, press_windows, run_task, show_in_folder,
+        touch_keyboard,
     },
     music::{Cover, Wish},
     recent::{JumpList, Task},
@@ -192,8 +193,8 @@ pub fn app_menu(app: &App, JumpList { files: recent, tasks }: &JumpList, asks_en
         );
         let explorer = |exe: &String| exe.to_lowercase().ends_with("\\explorer.exe");
         let windows = app.windows.clone();
-        // The desktop belongs to Explorer as well.
-        if !app.exe.as_ref().is_some_and(explorer) {
+        // The desktop belongs to Explorer as well. Windows ends no program with more rights for the dock.
+        if !app.exe.as_ref().is_some_and(explorer) && windows.iter().any(|window| obeys(*window)) {
             let words = if asks_end {
                 say("Mất phần chưa lưu, vẫn tắt?", "Unsaved work is lost. End?")
             } else {
@@ -489,20 +490,20 @@ pub fn small_menu(small: &Small, asks_end: bool) -> Page {
             Then::Stay
         });
     }
-    // The desktop belongs to Explorer as well.
-    if !small.program.starts_with("explorer.exe") {
+    let window = small.entry.window as isize;
+    // As in the menu of an app.
+    if !small.program.starts_with("explorer.exe") && obeys(window) {
         menu.line();
         let words = if asks_end {
             say("Mất phần chưa lưu, vẫn tắt?", "Unsaved work is lost. End?")
         } else {
             say("Kết thúc tác vụ", "End task")
         };
-        let window = small.entry.window;
         menu.row('\u{E74D}', words, move |content| {
             if !std::mem::replace(&mut content.panels.asks_end, true) {
                 return Then::Stay;
             }
-            end(&[window as isize]);
+            end(&[window]);
             Then::Close
         });
     }

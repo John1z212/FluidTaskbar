@@ -136,7 +136,7 @@ Put them on the dock, keep them in the drawer, or switch them off.
 > [!NOTE]
 > The program is not signed yet, so Windows may show "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**, or [build it yourself](#build-it-yourself).
 
-**To leave,** right-click the dock and choose **Quit dock**. The Windows taskbar comes back. To remove it, turn off "Start with Windows" in the settings, quit, and delete the folder.
+**To leave,** right-click the dock and choose **Quit dock**. The Windows taskbar comes back. To remove it, turn off "Start with Windows" in the settings (it is a task of Windows, not an entry in Task Manager), quit, and delete the folder.
 
 <details>
 <summary><b>Keys and clicks</b></summary>
@@ -181,7 +181,7 @@ The dock has no account and sends no statistics. It asks the internet only for w
 
 Two more things go online only when you click them: a web search opens Google in your browser, and "Get Everything" downloads that program with winget.
 
-Settings, notes and reminders stay in the folder `data` beside the program, so do not share that folder. A spare copy of the settings, notes and reminders is kept in `%APPDATA%\FluidTaskbar`; the dock takes them from there if `data` is gone. To remove everything, delete both folders.
+Settings, notes and reminders stay in the folder `FluidTaskbar-data` beside the program (`data` up to 1.0.7; the dock moves them over by itself), so do not share that folder. A spare copy of the settings, notes and reminders is kept in `%APPDATA%\FluidTaskbar`; the dock takes them from there if that folder is gone. To remove everything, delete both folders.
 
 `FluidTaskbar.log` beside the program tells what the dock did and what failed. It holds your version of Windows, the make of the computer, graphics card and screens, which of some well-known desktop programs run, the settings of the dock, and how it kept up. It has no window titles, notifications, typed text, file names, songs, networks or names of your apps. The dock never sends it anywhere.
 

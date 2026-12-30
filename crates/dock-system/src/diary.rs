@@ -84,7 +84,7 @@ pub fn about(text: &str) {
     DIARY.lock().unwrap_or_else(|e| e.into_inner()).about = stamped(&clean(text));
 }
 
-/// Takes over the file that older versions wrote inside `data`.
+/// Takes over the file that older versions wrote inside their folder.
 pub fn begin() {
     if let (Ok(file), Ok(data)) = (file(), data_dir())
         && !is_test_copy()

@@ -23,6 +23,7 @@ use crate::{
     com::aside,
     log,
     recent::Task,
+    swipe::outranks,
     window_list::{hwnd, owner_of},
 };
 
@@ -220,7 +221,7 @@ pub fn switch_to(id: WindowId) {
     // SAFETY: A window that is gone only makes these fail.
     unsafe {
         if is_minimised(id) {
-            let _ = ShowWindowAsync(hwnd(id), SW_RESTORE);
+            show(id, SW_RESTORE, SC_RESTORE);
         }
         let popup = GetLastActivePopup(hwnd(id));
         let _ = SetForegroundWindow(if popup.is_invalid() { hwnd(id) } else { popup });
@@ -228,8 +229,25 @@ pub fn switch_to(id: WindowId) {
 }
 
 pub fn minimize(id: WindowId) {
-    // SAFETY: A window that is gone only makes it fail.
-    let _ = unsafe { ShowWindowAsync(hwnd(id), SW_MINIMIZE) };
+    show(id, SW_MINIMIZE, SC_MINIMIZE);
+}
+
+/// Windows refuses `how` for windows of programs with more rights, the Task Manager among them. What
+/// their own menu does, `menu`, it lets through.
+fn show(id: WindowId, how: SHOW_WINDOW_CMD, menu: u32) {
+    // SAFETY: A window that is gone only makes both fail.
+    unsafe {
+        if !ShowWindowAsync(hwnd(id), how).as_bool() {
+            let _ = PostMessageW(Some(hwnd(id)), WM_SYSCOMMAND, WPARAM(menu as usize), LPARAM(0));
+        }
+    }
+}
+
+/// Whether the dock may do everything with this window. With one of a program that has more rights it
+/// can only have it minimised, brought back and closed, and Windows shows its own effect.
+pub fn obeys(id: WindowId) -> bool {
+    let pid = owner_of(id);
+    pid == 0 || !outranks(pid) || outranks(std::process::id())
 }
 
 /// Whether Windows shows how this window is minimised and comes back.
@@ -257,7 +275,11 @@ pub fn is_maximised(id: WindowId) -> bool {
 /// Asks a window to close. It may ask the user first.
 pub fn close(id: WindowId) {
     // SAFETY: Posting to a window that is gone only fails.
-    let _ = unsafe { PostMessageW(Some(hwnd(id)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    unsafe {
+        // The second is for windows of programs with more rights, as in `show`.
+        let _ = PostMessageW(Some(hwnd(id)), WM_CLOSE, WPARAM(0), LPARAM(0))
+            .or_else(|_| PostMessageW(Some(hwnd(id)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)));
+    }
 }
 
 /// What the menu of a window offers now, as `SC_...`.
@@ -266,12 +288,13 @@ pub fn offers(id: WindowId) -> Vec<u32> {
     let style = unsafe { GetWindowLongPtrW(hwnd(id), GWL_STYLE) as u32 };
     let zoomed = is_maximised(id);
     let (has, plain) = (|what: WINDOW_STYLE| style & what.0 != 0, !zoomed && !is_minimised(id));
+    let obeys = obeys(id);
     let all = [
         (SC_RESTORE, !plain),
-        (SC_MOVE, plain),
-        (SC_SIZE, plain && has(WS_THICKFRAME)),
+        (SC_MOVE, plain && obeys),
+        (SC_SIZE, plain && obeys && has(WS_THICKFRAME)),
         (SC_MINIMIZE, has(WS_MINIMIZEBOX) && !is_minimised(id)),
-        (SC_MAXIMIZE, has(WS_MAXIMIZEBOX) && !zoomed),
+        (SC_MAXIMIZE, has(WS_MAXIMIZEBOX) && !zoomed && obeys),
         (SC_CLOSE, true),
     ];
     all.into_iter().filter(|(_, yes)| *yes).map(|(what, _)| what).collect()

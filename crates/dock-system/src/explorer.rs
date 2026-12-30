@@ -56,6 +56,12 @@ impl Shell for Bars {
     }
 }
 
+/// Whether Explorer has made its taskbar and shows it, or this dock has hidden it.
+pub fn has_taskbar() -> bool {
+    // SAFETY: Only looks.
+    bars().into_iter().any(|bar| is_ghost(bar) || unsafe { IsWindowVisible(bar) }.as_bool())
+}
+
 /// Other programs can own a window of the same class, so only those of the program that
 /// shows the desktop count.
 fn bars() -> Vec<HWND> {

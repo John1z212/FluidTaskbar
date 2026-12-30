@@ -283,7 +283,11 @@ pub fn has_touchpad() -> bool {
 /// Whether the program in front has more rights than Explorer: nobody else's keys get to it, and
 /// the swipe would do nothing at all.
 pub fn front_outranks() -> bool {
-    let pid = front_process();
+    outranks(front_process())
+}
+
+/// Whether the program `pid` runs with the rights of an administrator, or may not even be asked.
+pub(crate) fn outranks(pid: u32) -> bool {
     // SAFETY: `Owned` closes both; the output is as large as said.
     pid != 0
         && unsafe {

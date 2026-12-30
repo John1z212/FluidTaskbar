@@ -24,17 +24,16 @@ use dock_core::{
     widgets::Widget,
 };
 use dock_system::{
-    actions::{close, is_minimised},
-    autostart::Autostart,
+    actions::{close, is_minimised, obeys},
     capture::CaptureEvent,
     com::aside,
     computer::{describe, screens},
     desktops::wallpaper,
-    diary::about,
+    diary::{self, about},
     drop::is_carrying,
-    explorer::{Bars, FreeSpace},
+    explorer::{Bars, FreeSpace, has_taskbar},
     guard,
-    home::{data_dir, fetch_spare, keep_spare, own_name, taskbar_backup},
+    home::{data_dir, fetch_spare, keep_spare, leave_old_folder, moved_pin, own_name, taskbar_backup},
     keys::{self, KeySignal},
     log,
     pins::windows_pins,
@@ -132,6 +131,8 @@ const WALK: Duration = Duration::from_secs(8);
 const HOLDS: Duration = Duration::from_millis(100);
 /// How often to see whether another bubble has gone, so that the tray can come.
 const CLEARS: Duration = Duration::from_millis(15);
+/// How long the taskbar of Windows may take to come when somebody signs in.
+const TASKBAR_WAIT: Duration = Duration::from_secs(15);
 const GUARD_WAIT: Duration = Duration::from_secs(3);
 /// How long the dock may take to end.
 const ENDS: Duration = Duration::from_secs(3);
@@ -150,6 +151,14 @@ pub fn run(args: Args) -> std::result::Result<(), Error> {
     // SAFETY: Reads the error CreateMutexW just left.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         return Err("the dock is already running".into());
+    }
+    let moved = leave_old_folder();
+    diary::begin();
+    if moved > 0 {
+        log!("dock: {moved} files of an older version moved to the folder of now");
+    }
+    if !args.keep_taskbar {
+        wait_for_taskbar();
     }
     // SAFETY: Called once, before the first window; COM stays for the thread's whole life.
     unsafe {
@@ -190,6 +199,19 @@ pub fn run(args: Args) -> std::result::Result<(), Error> {
     keep_spare();
     log!("dock: ended");
     result
+}
+
+/// Windows may start the dock before it has made its taskbar, and then does not yet know how the user
+/// has set that one. Without any the dock comes all the same.
+fn wait_for_taskbar() {
+    let since = Instant::now();
+    if has_taskbar() {
+        return;
+    }
+    while !has_taskbar() && since.elapsed() < TASKBAR_WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    log!("dock: waited {} ms for the taskbar of Windows", since.elapsed().as_millis());
 }
 
 /// The threads that are waited for at the end ask other programs, and one of those may hang. The
@@ -312,15 +334,15 @@ impl Host {
             Err(e) => log!("dock: the settings stay as the last version wrote them: {e}"),
         }
         let mut config = Config::load(&file);
+        for pin in config.pins.iter_mut().flatten() {
+            pin.open = moved_pin(&pin.open).unwrap_or_else(|| std::mem::take(&mut pin.open));
+        }
         speak(config.speech);
         config.hover = args.hover.unwrap_or(config.hover);
         if args == Args::default() {
             // Somebody has opened it, and no test.
-            Autostart::new().iter().for_each(|entry| {
-                if let Err(e) = entry.mind(config.pins.is_none()) {
-                    log!("dock: starting with Windows could not be set: {e}");
-                }
-            });
+            let first = config.pins.is_none();
+            crate::settings::know_start(move |entry| entry.mind(first));
         }
         let tale = Tale::new(&config);
         let apps = Apps::new(config.pins.clone().unwrap_or_else(windows_pins));
@@ -1133,6 +1155,7 @@ impl Host {
             self.end_switch(there)?;
         }
         if let Some(bar) = &mut self.bar {
+            self.todo.page |= wants.page;
             if wants.look {
                 bar.restyle(&mut self.content)?;
             }
@@ -1465,7 +1488,11 @@ impl Host {
         // Nothing flies while an app fills the screen.
         let free = |ids: &[WindowId]| {
             let mut all = [content.front].into_iter().chain(ids.iter().map(|id| Some(*id)));
-            config.minimised != Style::Windows && !still && !all.any(|id| full_screen.is_on(id, has_screen))
+            config.minimised != Style::Windows
+                && !still
+                && !all.any(|id| full_screen.is_on(id, has_screen))
+                // The effect of Windows cannot be turned off there: there would be two at once.
+                && ids.iter().all(|id| obeys(*id))
         };
         for wish in wishes {
             self.flights.ask(&ground, wish, free(&[wish.0]));

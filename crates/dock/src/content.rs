@@ -104,6 +104,8 @@ pub enum Leave {
 /// What the main loop has to do for what was chosen.
 #[derive(Default)]
 pub struct Wants {
+    /// Draw the open panel anew.
+    pub page: bool,
     /// Remember the settings and what is pinned.
     pub save: bool,
     /// Show the dock the way the settings say.

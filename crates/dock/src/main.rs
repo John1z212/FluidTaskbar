@@ -41,7 +41,7 @@ use std::process::ExitCode;
 
 use dock_system::{
     below::{HELPER, serve},
-    diary::{self, watch_crashes},
+    diary::watch_crashes,
     home::be_test_copy,
     icons, log,
 };
@@ -65,7 +65,6 @@ fn main() -> ExitCode {
         if args.test_copy {
             be_test_copy();
         }
-        diary::begin();
         host::run(args)
     });
     if let Err(e) = &done {

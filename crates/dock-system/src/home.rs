@@ -20,6 +20,26 @@ const OWN: [&str; 4] = [SETTINGS, "desk.json", "clocks.json", "usage.json"];
 const SETTINGS: &str = "config.json";
 /// The shortcuts that were dropped on the dock.
 const PINS: &str = "pins";
+/// Named after the dock: other programs in the same folder may have a `data` as well.
+const FOLDER: &str = "FluidTaskbar-data";
+/// Up to 1.0.7.
+const OLD_FOLDER: &str = "data";
+/// All that those versions wrote there, besides what is in `OLD_FOLDERS`. The settings last: they
+/// tell whose folder it is.
+const OLD_FILES: [&str; 11] = [
+    "taskbar-original",
+    "desk.json",
+    "clocks.json",
+    "usage.json",
+    "claude.json",
+    "failures",
+    "config.broken.json",
+    "desk.broken.json",
+    "dock.log",
+    "dock.old.log",
+    SETTINGS,
+];
+const OLD_FOLDERS: [&str; 2] = [PINS, "lyrics"];
 
 /// Call first of all: the two must not share a file or a name.
 pub fn be_test_copy() {
@@ -46,7 +66,78 @@ pub fn data_dir() -> io::Result<PathBuf> {
 /// up keeps the settings.
 fn data_dir_for(exe: &Path, test_copy: bool) -> PathBuf {
     let target = exe.ancestors().find(|dir| dir.file_name().is_some_and(|name| name == "target"));
-    target.unwrap_or(exe).with_file_name(if test_copy { "data-test" } else { "data" })
+    target.unwrap_or(exe).with_file_name(if test_copy { "data-test" } else { FOLDER })
+}
+
+/// Brings the files of older versions out of `data`. Only while no other dock runs. Returns how many
+/// there were.
+pub fn leave_old_folder() -> usize {
+    match data_dir() {
+        Ok(new) if !is_test_copy() => take_over(&new.with_file_name(OLD_FOLDER), &new),
+        _ => 0,
+    }
+}
+
+/// Files of other programs stay where they are. So does what is newer in `new`: an older version that
+/// came back for a while has written into `old` again, and then that is the newer one.
+fn take_over(old: &Path, new: &Path) -> usize {
+    if !is_ours(old) {
+        return 0;
+    }
+    let inside = |folder: &&str| {
+        let all = fs::read_dir(old.join(folder)).into_iter().flatten().flatten();
+        all.map(|file| Path::new(folder).join(file.file_name())).collect::<Vec<_>>()
+    };
+    let changed = |file: &Path| fs::metadata(file).and_then(|about| about.modified()).ok();
+    let mut count = 0;
+    for name in OLD_FOLDERS.iter().flat_map(inside).chain(OLD_FILES.iter().map(PathBuf::from)) {
+        let (from, to) = (old.join(&name), new.join(&name));
+        if !from.is_file() || changed(&from) <= changed(&to) {
+            continue;
+        }
+        match carry(&from, &to) {
+            Ok(()) => count += 1,
+            Err(e) => log!("dock: a file stays in the old folder: {e}"),
+        }
+    }
+    // Only empty ones go.
+    OLD_FOLDERS.iter().for_each(|folder| drop(fs::remove_dir(old.join(folder))));
+    let _ = fs::remove_dir(old);
+    count
+}
+
+/// Whether the dock has made the folder. Without settings of the dock there is what it notes by itself.
+fn is_ours(folder: &Path) -> bool {
+    match fs::read(folder.join(SETTINGS)) {
+        Ok(text) => String::from_utf8_lossy(&text).contains("\"minimised\""),
+        Err(e) => {
+            e.kind() == io::ErrorKind::NotFound
+                && ["usage.json", "taskbar-original"].iter().any(|name| folder.join(name).is_file())
+        }
+    }
+}
+
+fn carry(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to.parent().unwrap_or(to))?;
+    fs::rename(from, to).or_else(|_| {
+        // Another program holds it. Never half a file, as below.
+        let half = to.with_extension("half");
+        fs::copy(from, &half)?;
+        fs::rename(half, to)
+    })
+}
+
+/// Where a shortcut that was dropped on the dock is now, if the settings still know it in the
+/// folder of before.
+pub fn moved_pin(open: &str) -> Option<String> {
+    moved_pin_in(open, &data_dir().ok()?.join(PINS))
+}
+
+fn moved_pin_in(open: &str, pins: &Path) -> Option<String> {
+    let open = Path::new(open);
+    let here = pins.join(open.file_name()?);
+    let was_ours = open.parent()?.file_name()? == PINS && open != here;
+    (was_ours && here.is_file()).then(|| here.to_string_lossy().into_owned())
 }
 
 /// Where the spare copy is. A test copy of the dock has none.
@@ -66,7 +157,7 @@ pub fn keep_spare() {
     }
 }
 
-/// Takes the settings from the spare copy if there are none: `data` was deleted, or the dock
+/// Takes the settings from the spare copy if there are none: the folder was deleted, or the dock
 /// lies in a new folder. Nothing that is there is changed.
 pub fn fetch_spare() {
     let (Ok(data), Some(spare)) = (data_dir(), spare_dir()) else { return };
@@ -137,13 +228,96 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Two folders of their own, and what is in a file there.
+    fn folders(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dock-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (old, new) = (dir.join(OLD_FOLDER), dir.join(FOLDER));
+        fs::create_dir_all(old.join(PINS)).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        (dir, old, new)
+    }
+
+    const OURS: &str = r#"{"minimised": "drop"}"#;
+
+    #[test]
+    fn the_files_of_older_versions_come_along_and_their_folder_goes() {
+        let (dir, old, new) = folders("moves");
+        fs::create_dir_all(old.join("lyrics")).unwrap();
+        let all = [
+            (SETTINGS, OURS),
+            ("desk.json", "note"),
+            ("pins/a.lnk", "link"),
+            ("lyrics/1.json", "la"),
+            ("taskbar-original", "1"),
+        ];
+        all.iter().for_each(|(name, text)| fs::write(old.join(name), text).unwrap());
+        assert_eq!(take_over(&old, &new), all.len());
+        for (name, text) in all {
+            assert_eq!(fs::read_to_string(new.join(name)).unwrap(), text, "{name}");
+        }
+        assert!(!old.exists());
+        assert_eq!(take_over(&old, &new), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn files_of_other_programs_stay_where_they_are() {
+        let (dir, old, new) = folders("others");
+        fs::write(old.join("save.dat"), "theirs").unwrap();
+        fs::write(old.join(SETTINGS), r#"{"volume": 3}"#).unwrap();
+        assert_eq!(take_over(&old, &new), 0, "nothing there is of the dock");
+        fs::write(old.join(SETTINGS), OURS).unwrap();
+        assert_eq!(take_over(&old, &new), 1, "both share the folder");
+        assert_eq!(fs::read_to_string(old.join("save.dat")).unwrap(), "theirs");
+        // Nobody has changed a setting yet.
+        fs::write(old.join("usage.json"), "{}").unwrap();
+        assert_eq!(take_over(&old, &new), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn after_an_older_version_came_back_the_newer_file_counts() {
+        let (dir, old, new) = folders("back");
+        let write = |file: PathBuf, text: &str, age: u64| {
+            fs::write(&file, text).unwrap();
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            fs::File::options().write(true).open(file).unwrap().set_modified(time).unwrap();
+        };
+        write(old.join(SETTINGS), OURS, 10);
+        write(new.join(SETTINGS), "before", 60);
+        write(old.join("desk.json"), "before", 60);
+        write(new.join("desk.json"), "newer", 10);
+        assert_eq!(take_over(&old, &new), 1);
+        assert_eq!(fs::read_to_string(new.join(SETTINGS)).unwrap(), OURS);
+        assert_eq!(fs::read_to_string(new.join("desk.json")).unwrap(), "newer");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_dropped_shortcut_is_found_in_the_folder_of_now() {
+        let (dir, old, new) = folders("pins");
+        let pins = new.join(PINS);
+        fs::create_dir_all(&pins).unwrap();
+        fs::write(pins.join("a.lnk"), "").unwrap();
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        let here = Some(text(pins.join("a.lnk")));
+        assert_eq!(moved_pin_in(&text(old.join("pins/a.lnk")), &pins), here);
+        assert_eq!(moved_pin_in(r"D:\Elsewhere\data\pins\a.lnk", &pins), here, "the dock was moved");
+        for other in [r"C:\apps\a.lnk", r"D:\data\pins\b.lnk", r"shell:AppsFolder\x!App", "", &text(pins.join("a.lnk"))]
+        {
+            assert_eq!(moved_pin_in(other, &pins), None, "{other}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn the_files_lie_next_to_the_program_or_to_target() {
         for (exe, dir) in [
-            (r"C:\apps\dock\dock.exe", r"C:\apps\dock\data"),
-            (r"C:\Dock\dock.exe", r"C:\Dock\data"),
-            (r"C:\Dock\target\release\dock.exe", r"C:\Dock\data"),
-            (r"C:\Dock\target\debug\deps\dock-1.exe", r"C:\Dock\data"),
+            (r"C:\apps\dock\dock.exe", r"C:\apps\dock\FluidTaskbar-data"),
+            (r"C:\Dock\dock.exe", r"C:\Dock\FluidTaskbar-data"),
+            (r"C:\Dock\target\release\dock.exe", r"C:\Dock\FluidTaskbar-data"),
+            (r"C:\Dock\target\debug\deps\dock-1.exe", r"C:\Dock\FluidTaskbar-data"),
         ] {
             assert_eq!(data_dir_for(Path::new(exe), false), Path::new(dir));
         }
